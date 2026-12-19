@@ -1,49 +1,35 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.audio;
 
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.*;
 
-/**
- * Server's Audio Thread
- */
+/** Ordered downlink processing. Drop excess live audio instead of accumulating an unbounded delay. */
 public final class AudioThread {
+    private static volatile AudioThread instance;
+    private final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(512), runnable -> {
+                Thread thread = new Thread(runnable, "SVG-Audio");
+                thread.setDaemon(true);
+                return thread;
+            }, new ThreadPoolExecutor.DiscardPolicy());
 
-    private static AudioThread instance;
-
-    private final ExecutorService executor;
-
-    /**
-     * EntryPoint
-     */
-    public AudioThread() {
-        this.executor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "SVG-Audio");
-            t.setDaemon(true);
-            return t;
-        });
-        instance = this;
-    }
-
-    /**
-     * Stop Thread
-     */
+    /** Install the ordered downlink worker for this server. */
+    public AudioThread() { instance = this; }
+    /** Discard waiting frames and stop the worker. */
     public static void shutdown() {
-        instance.executor.shutdownNow();
+        AudioThread current = instance;
+        if (current != null) current.executor.shutdownNow();
     }
-
     /**
-     * Gets the executor to execute on Audio Thread
-     * @return executor
+     * Get this server’s downlink executor.
+     * @return the bounded executor
      */
-    public ExecutorService getExecutor() {
-        return instance.executor;
-    }
-
+    public ExecutorService getExecutor() { return executor; }
     /**
-     * Execute code on the thread
-     * @param runnable code to execute
+     * Submit one frame while the audio worker is live.
+     * @param runnable frame processor
      */
     public static void execute(Runnable runnable) {
-        instance.getExecutor().execute(runnable);
+        AudioThread current = instance;
+        if (current != null) current.executor.execute(runnable);
     }
 }

@@ -1,5 +1,14 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.audio;
 
+import org.eclipse.jetty.websocket.api.RemoteEndpoint;
+import org.eclipse.jetty.websocket.api.WriteCallback;
+import de.maxhenkel.voicechat.api.packets.EntitySoundPacket;
+import io.github.theodoremeyer.simplevoicegeyser.core.api.sender.SvgPlayer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import de.maxhenkel.voicechat.api.VoicechatServerApi;
 import de.maxhenkel.voicechat.api.audiolistener.AudioListener;
 import de.maxhenkel.voicechat.api.audiolistener.PlayerAudioListener;
@@ -128,7 +137,10 @@ class SvgAudioListenerTest {
         if (type == boolean.class) {
             return false;
         }
-        if (type == int.class || type == long.class || type == float.class || type == double.class) {
+        if (type == double.class) return 0D;
+        if (type == float.class) return 0F;
+        if (type == long.class) return 0L;
+        if (type == int.class) {
             return 0;
         }
         return null;
@@ -275,6 +287,76 @@ class SvgAudioListenerTest {
 
         @Override
         public void error(String msg, Throwable t) {
+        }
+    }
+
+
+    private static SvgPlayer sample(UUID id, double x) {
+        return new SvgPlayer() {
+            @Override public UUID getUniqueId() { return id; }
+            @Override public String getName() { return id.toString(); }
+            @Override public boolean hasPermission(String permission) { throw new AssertionError(); }
+            @Override public boolean isOnline() { throw new AssertionError(); }
+            @Override public Object getPlayer() { throw new AssertionError(); }
+            @Override public void chat(String text) { throw new AssertionError(); }
+            @Override public void sendMessage(String text) { throw new AssertionError(); }
+            @Override public AudioPosition audioPosition() { return new AudioPosition(x, 0, 0, 0, false); }
+        };
+    }
+
+    @Test
+    void downlinkFreezesPositionAndPacketBeforeWorkerRuns() throws Exception {
+        new SvgCore(new FakePlatform());
+        UUID receiver = UUID.randomUUID(), sender = UUID.randomUUID();
+        CountDownLatch release = new CountDownLatch(1);
+        LinkedBlockingQueue<ByteBuffer> frames = new LinkedBlockingQueue<>();
+        try {
+            SvgCore.getPlayerManager().addPlayer(sample(receiver, 0));
+            SvgCore.getPlayerManager().addPlayer(sample(sender, 5));
+            RemoteEndpoint remote = proxy(RemoteEndpoint.class, call -> {
+                frames.add(((ByteBuffer) call.args()[0]).order(ByteOrder.LITTLE_ENDIAN));
+                ((WriteCallback) call.args()[1]).writeSuccess();
+                return null;
+            });
+            Session session = proxy(Session.class, call -> switch (call.methodName()) {
+                case "getRemote" -> remote;
+                case "isOpen" -> true;
+                default -> throw new AssertionError(call.methodName());
+            });
+            VoicechatServerApi api = proxy(VoicechatServerApi.class, call -> switch (call.methodName()) {
+                case "createDecoder" -> proxy(OpusDecoder.class);
+                case "getVoiceChatDistance" -> 10D;
+                default -> throw new AssertionError(call.methodName());
+            });
+            AudioSessionNegotiation negotiation = new AudioSessionNegotiation(AudioTransportMode.SVG_V2, true);
+            negotiation.updateClientCapabilities(true, true, true, true);
+            SvgAudioListener listener = new SvgAudioListener(receiver, session, api, negotiation);
+            byte[] data = {4, 5, 6};
+            EntitySoundPacket packet = proxy(EntitySoundPacket.class, call -> switch (call.methodName()) {
+                case "getEntityUuid", "getSender" -> sender;
+                case "getSequenceNumber" -> 87L;
+                case "getOpusEncodedData" -> data;
+                case "getDistance" -> 10F;
+                default -> throw new AssertionError(call.methodName());
+            });
+            AudioThread.execute(() -> {
+                try { release.await(3, TimeUnit.SECONDS); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+            });
+            listener.onAudioReceived(packet);
+            data[0] = 90;
+            SvgCore.getPlayerManager().addPlayer(sample(sender, -100));
+            release.countDown();
+            ByteBuffer frame = frames.poll(3, TimeUnit.SECONDS);
+            assertNotNull(frame);
+            assertEquals(87, frame.getInt(4));
+            assertTrue(frame.getShort(8) < -32000);
+            assertEquals(16384, frame.getShort(10), 1);
+            assertEquals(4, frame.get(20));
+            listener.unRegister();
+        } finally {
+            release.countDown();
+            SvgCore.disable();
         }
     }
 }

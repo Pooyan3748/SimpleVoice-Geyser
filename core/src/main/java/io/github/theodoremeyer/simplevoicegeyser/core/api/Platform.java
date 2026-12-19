@@ -68,4 +68,12 @@ public interface Platform {
     boolean isDependencyEnabled(String name);
 
 
+
+    /**
+     * Dispatch work off the server tick thread.
+     * @param work task without game state access
+     */
+    default void background(Runnable work) {
+        java.util.concurrent.CompletableFuture.runAsync(work);
+    }
 }

@@ -104,4 +104,13 @@ public abstract class SvgFile {
      */
     public abstract List<String> getStringList(String path, List<String> def);
 
+
+    /**
+     * Read and migrate settings.
+     * @return replacement configuration
+     */
+    public SvgConfig reloaded() {
+        reload();
+        return new SvgConfig(this);
+    }
 }

@@ -71,7 +71,12 @@ public class ChatPacket implements Packet {
             socket.getConnection().sendChat("You: " + sanitized.sanitized);
 
             if (player != null) {
-                player.chat(outbound);
+                var origin = socket.getConnection();
+                player.execute(() -> {
+                    if (origin.isAuthenticated() && SvgCore.getConnectionManager().get(origin.getUuid()) == origin) {
+                        player.chat(outbound);
+                    }
+                });
             } else {
                 socket.getConnection().sendStatus("You are not in-game. Message was broadcast.");
 

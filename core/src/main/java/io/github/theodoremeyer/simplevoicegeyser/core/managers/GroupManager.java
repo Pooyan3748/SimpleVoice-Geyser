@@ -1,5 +1,6 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.managers;
 
+import java.util.concurrent.CompletableFuture;
 import de.maxhenkel.voicechat.api.Group;
 import de.maxhenkel.voicechat.api.Group.Type;
 import de.maxhenkel.voicechat.api.VoicechatConnection;
@@ -29,6 +30,7 @@ public final class GroupManager {
     /**
      * Groups that are listed/Available
      */
+    private final Map<String, CompletableFuture<Group>> creating = new ConcurrentHashMap<>();
     private final Map<String, Group> groups = new ConcurrentHashMap<>(); //list of active groups
 
     /**
@@ -41,7 +43,7 @@ public final class GroupManager {
 
     /**
      * Create an SVC Group for SvgPlayer
-     * @param SvgPlayer SvgPlayer creating the group
+     * @param player login creating the group
      * @param groupName name of the group being created
      * @param password password of the group, default is 1a2b
      * @param groupType Open, Normal, or Isolated. Default is Open.
@@ -49,53 +51,74 @@ public final class GroupManager {
      * @param created whether to allow join already created groups
      * @return True/False
      */
-    public boolean createGroup(SvgPlayer SvgPlayer, String groupName, String password, Type groupType, boolean persistent, boolean created) {
+    public boolean createGroup(SvgPlayer player, String groupName, String password, Type groupType,
+                               boolean persistent, boolean created) {
         VoicechatServerApi api = getApi();
-        if (api == null) return false;
+        if (api == null || groupName == null || groupName.isBlank() || !player.ownsPlayer() || !player.isOnline()) {
+            return false;
+        }
+        VoicechatConnection connection = api.getConnectionOf(player.getUniqueId());
+        if (connection == null) return false;
 
-        VoicechatConnection connection = api.getConnectionOf(SvgPlayer.getUniqueId());
+        // A persistent builder may fire a group event during build(). Reserve the
+        // name first. No region may block waiting for a different region to finish.
+        CompletableFuture<Group> slot = new CompletableFuture<>();
+        CompletableFuture<Group> busy = creating.putIfAbsent(groupName, slot);
+        if (busy != null) {
+            if (!created) return false;
+            var session = SvgCore.getConnectionManager().get(player.getUniqueId());
+            busy.thenAccept(group -> {
+                if (group == null) return;
+                player.execute(() -> {
+                    if (api != getApi() || groups.get(groupName) != group || session == null
+                            || !session.isAuthenticated()
+                            || SvgCore.getConnectionManager().get(player.getUniqueId()) != session) return;
+                    VoicechatConnection current = api.getConnectionOf(player.getUniqueId());
+                    if (current != null) {
+                        current.setGroup(group);
+                        player.sendMessage(SvgCore.getPrefix() + SvgColor.DARK_BLUE + "joined Group " + groupName);
+                    }
+                });
+            }).exceptionally(error -> {
+                SvgCore.getLogger().error("Failed to join default voice group", error);
+                return null;
+            });
+            return true;
+        }
 
-        if (groups.containsKey(groupName)) { //whether the group already exists
-            if (!created) { //if we can add the SvgPlayer if the group is already created
-                SvgPlayer.sendMessage(SvgCore.getPrefix() + SvgColor.DARK_RED + "Group " + groupName + "already exists.");
-                return false;
-            } else {
-                if (connection != null) {
-                    connection.setGroup(groups.get(groupName));
-                    SvgPlayer.sendMessage(SvgCore.getPrefix() + SvgColor.DARK_BLUE + "joined Group " + groupName);
-                    return true;
-                } else {
-                    SvgPlayer.sendMessage(SvgCore.getPrefix() + SvgColor.DARK_RED + "Vc connection is null");
+        try {
+            Group existing = groups.get(groupName);
+            if (existing != null) {
+                if (!created) {
+                    player.sendMessage(SvgCore.getPrefix() + SvgColor.DARK_RED + "Group " + groupName + " already exists.");
                     return false;
                 }
+                connection.setGroup(existing);
+                player.sendMessage(SvgCore.getPrefix() + SvgColor.DARK_BLUE + "joined Group " + groupName);
+                return true;
             }
-        }
-
-        if (groupType == null) groupType = Type.NORMAL;
-
-        Group.Builder builder = api.groupBuilder()
-                .setName(groupName)
-                .setType(groupType)
-                .setPersistent(persistent);
-
-        if (password != null && !password.isEmpty()) {
-            builder.setPassword(password);
-        }
-        Group group = builder.build();
-
-        if (connection != null) {
-            if (connection.getGroup() !=null) {
-                SvgPlayer.sendMessage(SvgCore.getPrefix() + SvgColor.RED + "Leaving Group: " + connection.getGroup().getName());
+            Group group;
+            try {
+                Group.Builder builder = api.groupBuilder().setName(groupName)
+                        .setType(groupType == null ? Type.NORMAL : groupType).setPersistent(persistent);
+                if (password != null && !password.isEmpty()) builder.setPassword(password);
+                group = builder.build();
+            } catch (IllegalStateException | IllegalArgumentException invalid) {
+                player.sendMessage(SvgCore.getPrefix() + SvgColor.RED + "Invalid group name.");
+                return false;
+            }
+            if (connection.getGroup() != null) {
+                player.sendMessage(SvgCore.getPrefix() + SvgColor.RED + "Leaving Group: " + connection.getGroup().getName());
             }
             connection.setGroup(group);
-            SvgPlayer.sendMessage(SvgCore.getPrefix() + SvgColor.BLUE + "Joined Group: " + group.getName());
+            if (api != getApi()) return false;
+            groups.putIfAbsent(group.getName(), group);
+            player.sendMessage(SvgCore.getPrefix() + SvgColor.BLUE + "Joined Group: " + group.getName());
             return true;
-        } else {
-            SvgPlayer.sendMessage("Connection is null!");
+        } finally {
+            creating.remove(groupName, slot);
+            slot.complete(groups.get(groupName));
         }
-
-        SvgPlayer.sendMessage("Args not used correctly");
-        return false; // The Group could not be set.
     }
 
     /**
@@ -122,6 +145,7 @@ public final class GroupManager {
      * @return True/False
      */
     public boolean joinGroup(SvgPlayer svgPlayer, String groupName, String password) {
+        if (!svgPlayer.ownsPlayer() || !svgPlayer.isOnline()) return false;
 
         if (!svgPlayer.hasPermission("svg.vc.group.join")) {
             svgPlayer.sendMessage(SvgCore.getPrefix() + SvgColor.RED +
@@ -130,6 +154,7 @@ public final class GroupManager {
         }
 
         VoicechatServerApi api = getApi();
+        if (api == null) return false;
         VoicechatConnection connection = api.getConnectionOf(svgPlayer.getUniqueId());
 
         if (connection == null) {
@@ -170,12 +195,7 @@ public final class GroupManager {
                     + group.getName() + "' (" + group.getId() + "): " + e.getMessage());
         }
 
-        // Debug getLogger password state
-        SvgCore.getLogger().debug("[GROUPS]: svgPlayer: " + svgPlayer.getName()
-                + " | Group: " + groupName
-                + " | Provided Password: " + password
-                + " | Actual Password: " + groupPassword);
-
+        if (group.hasPassword() && groupPassword == null) return false;
         // Handle password check safely
         if (groupPassword != null) {
 
@@ -222,6 +242,7 @@ public final class GroupManager {
      * @return the group's name
      */
     public Optional<String> getJoinedGroupName(SvgPlayer SvgPlayer) {
+        if (!SvgPlayer.ownsPlayer() || !SvgPlayer.isOnline()) return Optional.empty();
         VoicechatServerApi api = getApi();
         if (api == null) return Optional.empty();
 
@@ -238,6 +259,7 @@ public final class GroupManager {
      * @param SvgPlayer SvgPlayer to leave a group
      */
     public void leaveGroup(SvgPlayer SvgPlayer) {
+        if (!SvgPlayer.ownsPlayer() || !SvgPlayer.isOnline()) return;
         VoicechatServerApi api = getApi();
         if (api == null) return;
 
@@ -254,6 +276,7 @@ public final class GroupManager {
      * @return whether the player is in a group
      */
     public boolean isInGroup(SvgPlayer SvgPlayer) {
+        if (!SvgPlayer.ownsPlayer() || !SvgPlayer.isOnline()) return false;
         VoicechatServerApi api = getApi();
         if (api == null) return false;
 
@@ -301,6 +324,10 @@ public final class GroupManager {
      * @param group the group to remove
      */
     public void removeGroup(Group group) {
-        groups.remove(group.getName());
+        groups.computeIfPresent(group.getName(), (key, current) ->
+                current.getId().equals(group.getId()) ? null : current);
     }
+
+    /** Invalidate groups on a voice server restart. */
+    public void clear() { groups.clear(); }
 }

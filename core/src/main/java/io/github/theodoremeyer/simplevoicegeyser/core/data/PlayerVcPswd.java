@@ -14,6 +14,9 @@ import java.util.UUID;
 public final class PlayerVcPswd {
 
     private final PasswordFile store;
+    private final java.util.concurrent.ConcurrentMap<UUID, Object> pending = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile boolean closed;
+    private final java.util.concurrent.Semaphore hashing = new java.util.concurrent.Semaphore(4);
 
     /**
      * Create the password Handler
@@ -76,11 +79,32 @@ public final class PlayerVcPswd {
 
         UUID uuid = player.getUniqueId();
         String username = player.getName();
-        String hash = BCrypt.hashpw(password, BCrypt.gensalt(12));
-
-        store.set(uuid, username, hash);
-
-        player.sendMessage(SvgCore.getPrefix() + "Password set successfully.");
+        Object revision = new Object();
+        if (closed) return;
+        pending.put(uuid, revision);
+        SvgCore.getPlatform().background(() -> {
+            try {
+                if (pending.get(uuid) != revision) return;
+                if (!hashing.tryAcquire()) {
+                    player.sendMessage(SvgCore.getPrefix() + "Password service busy. Please try again.");
+                    return;
+                }
+                String hash;
+                try { hash = BCrypt.hashpw(password, BCrypt.gensalt(12)); }
+                finally { hashing.release(); }
+                synchronized (this) {
+                    if (closed || !pending.remove(uuid, revision)) return;
+                    store.set(uuid, username, hash);
+                }
+                io.github.theodoremeyer.simplevoicegeyser.core.server.servlets.JettyWebSocket.AUTHENTICATOR.clearFailures(username);
+                player.sendMessage(SvgCore.getPrefix() + "Password set successfully.");
+            } catch (RuntimeException error) {
+                SvgCore.getLogger().error("Failed to set password for " + uuid, error);
+                player.sendMessage(SvgCore.getPrefix() + "Password update failed.");
+            } finally {
+                pending.remove(uuid, revision);
+            }
+        });
     }
 
     /**
@@ -90,14 +114,24 @@ public final class PlayerVcPswd {
      * @return if it is correct
      */
     public boolean validatePassword(String username, String password) {
-        UUID uuid = getUUID(username);
-        if (uuid == null) return false;
+        return validatePassword(getUUID(username), username, password);
+    }
 
+    /**
+     * Check credentials without holding a lock during BCrypt.
+     * @param uuid expected account identifier
+     * @param username account name
+     * @param password submitted password
+     * @return whether the same credential is still valid after verification
+     */
+    public boolean validatePassword(UUID uuid, String username, String password) {
+        if (uuid == null || password == null || closed || !uuid.equals(getUUID(username))) return false;
         String stored = store.getPasswordHash(uuid);
         if (stored == null) return false;
 
         try {
-            return BCrypt.checkpw(password, stored);
+            return BCrypt.checkpw(password, stored) && !closed
+                    && uuid.equals(getUUID(username)) && stored.equals(store.getPasswordHash(uuid));
         } catch (IllegalArgumentException e) {
             SvgCore.getLogger().warning(
                     "[PlayerData] Invalid bcrypt hash for user " + username
@@ -122,8 +156,9 @@ public final class PlayerVcPswd {
     /**
      * Save system
      */
-    public void shutdown() {
-        store.save();
+    public synchronized void shutdown() {
+        closed = true;
+        pending.clear();
         store.cleanup();
     }
 

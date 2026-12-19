@@ -12,7 +12,6 @@ import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.compatib
 import org.eclipse.jetty.websocket.api.Session;
 import org.json.JSONObject;
 
-import java.io.IOException;
 import java.util.UUID;
 
 /**
@@ -25,7 +24,9 @@ public final class SvgConnection {
     private final UUID uuid;
     private final Session session;
     private final SvgPlayer player;
-    private SvgAudioSender audioSender;
+    private volatile SvgAudioSender audioSender;
+    private final Outbound out;
+    private boolean suspended;
     private SvgAudioListener audioListener;
     private final AudioSessionNegotiation audioNegotiation;
     private final ClientIdentity clientIdentity;
@@ -45,6 +46,12 @@ public final class SvgConnection {
             AudioSessionNegotiation audioNegotiation,
             ClientIdentity clientIdentity
     ) {
+        this(session, player, audioNegotiation, clientIdentity, new Outbound(session));
+    }
+
+    SvgConnection(Session session, SvgPlayer player, AudioSessionNegotiation audioNegotiation,
+                  ClientIdentity clientIdentity, Outbound out) {
+        this.out = out;
         this.player = player;
         this.uuid = player.getUniqueId();
         this.session = session;
@@ -61,6 +68,10 @@ public final class SvgConnection {
             return;
         }
 
+        if (closed || suspended || !session.isOpen() || !player.ownsPlayer() || !player.isOnline()
+                || SvgCore.getConnectionManager().get(uuid) != this) {
+            throw new AuthException("This login is no longer active");
+        }
         VoicechatServerApi api = SvgCore.getBridge().getVcServerApi();
         if (api == null) {
             throw new AuthException("VoicechatServerApi is null");
@@ -75,14 +86,21 @@ public final class SvgConnection {
             throw new AuthException("Player has Simple Voice Chat mod installed");
         }
 
-        audioListener = new SvgAudioListener(uuid, session, api, audioNegotiation);
-        if (!audioListener.registerListener()) {
-            audioListener = null;
-            throw new AuthException("Failed to register audio listener for: " + uuid);
+        try {
+            audioListener = new SvgAudioListener(uuid, session, api, audioNegotiation, out);
+            if (!audioListener.registerListener()) throw new AuthException("Audio listener registration failed");
+            audioSender = new SvgAudioSender(api, player,
+                    () -> authenticated && SvgCore.getConnectionManager().get(uuid) == this);
+            if (suspended) audioSender.unregister();
+            if (!session.isOpen() || suspended || closed || !player.isOnline()
+                    || SvgCore.getConnectionManager().get(uuid) != this) {
+                throw new AuthException("Player left during voice setup");
+            }
+            authenticated = true;
+        } catch (RuntimeException | LinkageError failure) {
+            suspendVoice();
+            throw failure;
         }
-
-        audioSender = new SvgAudioSender(api, uuid);
-        authenticated = true;
 
         SvgCore.getLogger().debug(
                 "SvgConnection: Authenticated connection: "
@@ -97,60 +115,51 @@ public final class SvgConnection {
      * @param code close code
      * @param reason close reason
      */
-    public synchronized void disconnect(int code, String reason) {
-        if (closed) {
-            return;
+    public void disconnect(int code, String reason) {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            authenticated = false;
         }
+        try {
+            out.close(code, reason);
+        } finally {
+            // Release before removing the mapping. A replacement can also finish
+            // this cleanup synchronously on the owner before it registers.
+            player.execute(() -> {
+                suspendVoice();
+                if (SvgCore.getConnectionManager().get(uuid) == this) {
+                    SvgCore.getConnectionManager().remove(this);
+                    player.sendMessage(SvgCore.getPrefix() + "Audio Disconnected");
+                }
+            }, () -> {
+                suspendVoice();
+                SvgCore.getConnectionManager().remove(this);
+            });
+        }
+    }
 
-        closed = true;
+    /** Stop microphone and listener immediately, even when a proxy keeps the socket open. */
+    public synchronized void suspendVoice() {
+        if (suspended) return;
+        suspended = true;
         authenticated = false;
-
         if (audioSender != null) {
-            try {
-                audioSender.unregister();
-            } catch (Exception e) {
-                SvgCore.getLogger().debug("SvgConnection: Failed to unregister audio sender", e);
-            }
+            try { audioSender.unregister(); }
+            catch (RuntimeException failure) { SvgCore.getLogger().error("Voice sender cleanup failed", failure); }
         }
-
         if (audioListener != null) {
-            try {
-                audioListener.unRegister();
-            } catch (Exception e) {
-                SvgCore.getLogger().debug("SvgConnection: Failed to unregister audio listener", e);
-            }
-        }
-
-        if (session.isOpen()) {
-            try {
-                session.close(code, reason);
-            } catch (Exception e) {
-                SvgCore.getLogger().debug("SvgConnection: Failed to close websocket session", e);
-            }
-        }
-
-        SvgCore.getLogger().debug("SvgConnection: Disconnected connection: " + uuid + " (" + reason + ")");
-
-        if (player.isOnline()) {
-            player.sendMessage(SvgCore.getPrefix() + "Audio Disconnected");
+            try { audioListener.unRegister(); }
+            catch (RuntimeException failure) { SvgCore.getLogger().error("Voice listener cleanup failed", failure); }
         }
     }
 
     /**
-     * Send JSON data to the client
-     * @param json JSON packet
+     * Send a control frame in the same order as the audio stream.
+     * @param json message to serialize
      */
     public void sendJson(JSONObject json) {
-        if (closed || !session.isOpen()) {
-            return;
-        }
-
-        try {
-            session.getRemote().sendString(json.toString());
-        } catch (IOException e) {
-            SvgCore.getLogger().debug("SvgConnection: Failed to send json packet", e);
-            disconnect(ConnectionStates.DisconnectCodes.FATAL_ERROR.getCode(), "Packet send failure");
-        }
+        if (!closed) out.text(json.toString());
     }
 
     /**

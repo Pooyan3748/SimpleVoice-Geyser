@@ -1,7 +1,8 @@
 name: SimpleVoice-Geyser
 version: ${plugin_version}
 main: io.github.theodoremeyer.simplevoicegeyser.spigotmc.SvgPlugin
-api-version: ${spigot_version}
+api-version: '1.20'
+folia-supported: true
 description: Plugin to allow Bedrock clients to join Simple Voice Chat.
 author: TheodoreMeyer
 website: https://theodoremeyer.github.io

@@ -1,5 +1,6 @@
 package io.github.theodoremeyer.simplevoicegeyser.spigotmc.impl.data;
 
+import io.github.theodoremeyer.simplevoicegeyser.core.api.data.SvgConfig;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.data.SvgFile;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -16,7 +17,7 @@ import java.util.Set;
 public class ConfigFile extends SvgFile {
 
     private static final DateTimeFormatter BACKUP_TS = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
-    private final FileConfiguration config;
+    private volatile FileConfiguration config;
 
     private final File configFile;
 
@@ -71,13 +72,14 @@ public class ConfigFile extends SvgFile {
 
     @Override
     public void reload() {
-        FileConfiguration newConfig = YamlConfiguration.loadConfiguration(configFile);
-
-        config.getKeys(false).forEach(k -> config.set(k, null));
-
-        for (String key : newConfig.getKeys(false)) {
-            config.set(key, newConfig.get(key));
+        YamlConfiguration updated = new YamlConfiguration();
+        try {
+            updated.load(configFile);
+        } catch (IOException | org.bukkit.configuration.InvalidConfigurationException failure) {
+            throw new IllegalStateException("Cannot reload " + configFile, failure);
         }
+        // Never publish an empty or partially populated tree to network readers.
+        config = updated;
     }
 
     @Override
@@ -92,7 +94,8 @@ public class ConfigFile extends SvgFile {
 
     @Override
     public List<String> getStringList(String path, List<String> def) {
-        return config.isList(path) ? config.getStringList(path) : def;
+        FileConfiguration snapshot = config;
+        return snapshot.isList(path) ? snapshot.getStringList(path) : def;
     }
 
     @Override
@@ -108,5 +111,19 @@ public class ConfigFile extends SvgFile {
         } catch (IOException e) {
             throw new RuntimeException("Failed backing up config.yml", e);
         }
+    }
+
+    @Override
+    public SvgConfig reloaded() {
+        ConfigFile replacement = new ConfigFile(configFile, new YamlConfiguration());
+        replacement.reload();
+        SvgConfig result = new SvgConfig(replacement);
+        config = replacement.config;
+        return result;
+    }
+
+    private ConfigFile(File file, FileConfiguration initial) {
+        this.configFile = file;
+        this.config = initial;
     }
 }

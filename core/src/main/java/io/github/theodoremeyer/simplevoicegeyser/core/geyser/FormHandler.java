@@ -45,12 +45,15 @@ public final class FormHandler {
                 .button("Options")
                 .optionalButton("Admin Menu", isAdmin)
                 .validResultHandler(response -> {
-                    switch (response.clickedButtonId()) {
-                        case 0 -> groups(player);
-                        case 1 -> setPassword(player);
-                        case 2 -> options(player);
-                        case 3 -> adminMenu(player);
-                    }
+                    int choice = response.clickedButtonId();
+                    player.execute(() -> {
+                        switch (choice) {
+                            case 0 -> groups(player);
+                            case 1 -> setPassword(player);
+                            case 2 -> options(player);
+                            case 3 -> adminMenu(player);
+                        }
+                    });
                 })
                 .build();
         GeyserHook.sendForm(player.getUniqueId(), form);
@@ -71,18 +74,22 @@ public final class FormHandler {
                     .button("Invite")
                     .button("Leave")
                     .validResultHandler(response -> {
-                        switch (response.clickedButtonId()) {
-                            case 0 -> {
-                                // TODO needs to be in a new function
-                                // Temporary
-                                Form tempform = SimpleForm.builder()
-                                        .title("Invite")
-                                        .content("Work in progress")
-                                        .build();
-                                GeyserHook.sendForm(player.getUniqueId(), tempform);
+                        int choice = response.clickedButtonId();
+                        player.execute(() -> {
+                            switch (choice) {
+                                case 0 -> {
+                                    Form tempform = SimpleForm.builder()
+                                            .title("Invite")
+                                            .content(groupManager.getJoinedGroupName(player)
+                                                    .map(name -> "Ask your friend to run /svg jgroup " + name
+                                                            + ". Share any group password privately.")
+                                                    .orElse("You have left this group."))
+                                            .build();
+                                    GeyserHook.sendForm(player.getUniqueId(), tempform);
+                                }
+                                case 1 -> groupManager.leaveGroup(player);
                             }
-                            case 1 -> groupManager.leaveGroup(player);
-                        }
+                        });
                     })
                     .build();
         } else {
@@ -91,10 +98,13 @@ public final class FormHandler {
                     .button("Join")
                     .button("Create")
                     .validResultHandler(response -> {
-                        switch (response.clickedButtonId()) {
-                            case 0 -> joinGroup(player);
-                            case 1 -> createGroup(player);
-                        }
+                        int choice = response.clickedButtonId();
+                        player.execute(() -> {
+                            switch (choice) {
+                                case 0 -> joinGroup(player);
+                                case 1 -> createGroup(player);
+                            }
+                        });
                     })
                     .build();
         }
@@ -102,16 +112,13 @@ public final class FormHandler {
     }
 
     /**
-     * Will allow user to change setting in game instead of the webserver
+     * Point players to the controls owned by their web client.
      * @param player the player to open for.
      */
     private static void options(SvgPlayer player) {
-        // TODO
-        // Do stuff like mute and turn up and down volume
-        // Player information
         Form form = SimpleForm.builder()
                 .title("Options")
-                .content("Work in progress")
+                .content("Choose your microphone on the web join screen. Use the mute button in the web client during a call.")
                 .build();
         GeyserHook.sendForm(player.getUniqueId(), form);
     }
@@ -134,14 +141,15 @@ public final class FormHandler {
                     String gName = e.next();
                     String pswd = e.next();
                     int typeIndex = e.next();
-                    Group.Type[] groupArray = {
-                            Group.Type.NORMAL,
-                            Group.Type.OPEN,
-                            Group.Type.ISOLATED
-                    };
                     boolean persistent = e.next();
 
-                    groupManager.createGroup(player, gName, pswd, groupArray[typeIndex], persistent, false);
+                    if (typeIndex < 0 || typeIndex >= groupTypes.size()) return;
+                    Group.Type type = switch (typeIndex) {
+                        case 0 -> Group.Type.NORMAL;
+                        case 1 -> Group.Type.OPEN;
+                        default -> Group.Type.ISOLATED;
+                    };
+                    player.execute(() -> groupManager.createGroup(player, gName, pswd, type, persistent, false));
                 })
                 .build();
 
@@ -155,7 +163,8 @@ public final class FormHandler {
     private void joinGroup(SvgPlayer player) {
 
         DropdownComponent.@NonNull Builder dropdown = DropdownComponent.builder("Group Name");
-        for (String string : SvgCore.getGroupManager().getGroupNames()) {
+        List<String> names = List.copyOf(groupManager.getGroupNames());
+        for (String string : names) {
             dropdown.option(string);
         }
 
@@ -165,10 +174,11 @@ public final class FormHandler {
                 .input("password", "password")
                 .validResultHandler(response -> {
                     int dropdownIndex = response.next();
-                    String gName = groupManager.getGroupNames().get(dropdownIndex);
+                    if (dropdownIndex < 0 || dropdownIndex >= names.size()) return;
+                    String gName = names.get(dropdownIndex);
                     String pswd = response.asInput(1);
 
-                    SvgCore.getGroupManager().joinGroup(player, gName, pswd);
+                    player.execute(() -> groupManager.joinGroup(player, gName, pswd));
                 })
                 .build();
 
@@ -186,7 +196,7 @@ public final class FormHandler {
                 .validResultHandler((e) -> {
                     String password = e.next();
 
-                    SvgCore.getPasswordManager().setPassword(p, password);
+                    p.execute(() -> SvgCore.getPasswordManager().setPassword(p, password));
                 })
                 .build();
         GeyserHook.sendForm(p.getUniqueId(), form);
@@ -206,10 +216,13 @@ public final class FormHandler {
                 .label("Select a command to execute.")
                 .dropdown(dropdown)
                 .validResultHandler((e) -> {
-                    switch ((int) e.next()) {
-                        case 0 -> SvgCore.getCommand().execute(new CommandArgs("reload", p));
-                        case 1 -> SvgCore.getCommand().execute(new CommandArgs("checkUpdate", p));
-                    }
+                    int choice = e.next();
+                    p.execute(() -> {
+                        switch (choice) {
+                            case 0 -> SvgCore.getCommand().execute(new CommandArgs("reload", p));
+                            case 1 -> SvgCore.getCommand().execute(new CommandArgs("checkUpdate", p));
+                        }
+                    });
                 })
                 .build();
         GeyserHook.sendForm(p.getUniqueId(), form);

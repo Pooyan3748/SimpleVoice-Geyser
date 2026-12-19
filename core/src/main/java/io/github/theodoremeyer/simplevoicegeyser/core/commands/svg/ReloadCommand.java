@@ -1,8 +1,6 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.commands.svg;
 
 import io.github.theodoremeyer.simplevoicegeyser.core.SvgCore;
-import io.github.theodoremeyer.simplevoicegeyser.core.api.data.DataType;
-import io.github.theodoremeyer.simplevoicegeyser.core.api.data.SvgFile;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.sender.Sender;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.sender.SvgConsole;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.sender.SvgPlayer;
@@ -40,15 +38,15 @@ public class ReloadCommand implements SubCommand {
     }
 
     private void reload(Sender sender) {
-        SvgFile configFile = SvgCore.getPlatform().getFile(DataType.CONFIG);
-
-        configFile.reload();
-        SvgCore.getConfig().applyDefaults();
-
-        sender.sendMessage(SvgCore.getPrefix() + "Reloaded SimpleVoiceGeyser Config");
-        sender.sendMessage("The reload will not update all config values used. Several settings (such as the server port) require the server to be restarted to take effect.");
-
-        // Apply debug
-        SvgCore.getLogger().setDebug(SvgCore.getConfig().DEBUG.get());
+        SvgCore.getPlatform().background(() -> {
+            try {
+                SvgCore.reloadConfig();
+                sender.sendMessage(SvgCore.getPrefix() + "Reloaded SimpleVoiceGeyser Config");
+                sender.sendMessage("The reload will not update all config values used. Several settings (such as the server port) require the server to be restarted to take effect.");
+            } catch (RuntimeException error) {
+                SvgCore.getLogger().error("Failed to reload configuration", error);
+                sender.sendMessage(SvgCore.getPrefix() + "Configuration reload failed. Check the server log.");
+            }
+        });
     }
 }

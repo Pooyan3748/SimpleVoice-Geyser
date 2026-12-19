@@ -22,6 +22,21 @@ import java.io.File;
 public class SvgPlugin extends JavaPlugin implements Platform {
 
     private SvgCore core;
+    private volatile ServerTasks tasks;
+    private String mcVersion;
+    private final java.util.Set<String> dependencies = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    public ServerTasks tasks() { return tasks; }
+
+    @Override
+    public void background(Runnable work) {
+        tasks.background(work);
+    }
+
+    private void updateDependency(String name, boolean enabled) {
+        if (enabled) dependencies.add(name);
+        else dependencies.remove(name);
+    }
 
     private ConfigFile configFile;
 
@@ -31,6 +46,7 @@ public class SvgPlugin extends JavaPlugin implements Platform {
     @Override
     public void onLoad() {
         logger = new BukkitLogger(getLogger());
+        mcVersion = Bukkit.getBukkitVersion().split("-")[0];
 
         // Ensure plugin folder exists
         if (!getDataFolder().exists()) {
@@ -57,12 +73,26 @@ public class SvgPlugin extends JavaPlugin implements Platform {
     @Override
     public void onEnable() {
 
-        // core is already constructed in onLoad()
+        tasks = new ServerTasks(this);
+        for (var plugin : Bukkit.getPluginManager().getPlugins()) {
+            updateDependency(plugin.getName(), plugin.isEnabled());
+        }
+        Bukkit.getPluginManager().registerEvents(new org.bukkit.event.Listener() {
+            @org.bukkit.event.EventHandler
+            public void enabled(org.bukkit.event.server.PluginEnableEvent event) {
+                updateDependency(event.getPlugin().getName(), true);
+            }
+
+            @org.bukkit.event.EventHandler
+            public void disabled(org.bukkit.event.server.PluginDisableEvent event) {
+                updateDependency(event.getPlugin().getName(), false);
+            }
+        }, this);
 
         if (!core.init()) {
 
             logger.severe("Core initialization failed. Disabling plugin.");
-            Bukkit.getPluginManager().disablePlugin(this);
+            if (isEnabled()) Bukkit.getPluginManager().disablePlugin(this);
             return;
         }
 
@@ -72,7 +102,7 @@ public class SvgPlugin extends JavaPlugin implements Platform {
 
             logger.severe("Failed to register command: 'svg' not found in plugin.yml");
 
-            SvgCore.disable();
+            platformDisable();
             return;
         }
 
@@ -84,7 +114,12 @@ public class SvgPlugin extends JavaPlugin implements Platform {
     @Override
     public void onDisable() {
         HandlerList.unregisterAll(this);
-        SvgCore.disable();
+        try {
+            if (core != null) SvgCore.disable();
+        } finally {
+            if (tasks != null) tasks.stop();
+            dependencies.clear();
+        }
     }
 
     //--------------
@@ -103,7 +138,7 @@ public class SvgPlugin extends JavaPlugin implements Platform {
 
     @Override
     public String getServerMcVersion() {
-        return Bukkit.getBukkitVersion().split("-")[0]; //e.g. "1.20.4"
+        return mcVersion;
     }
 
     @Override
@@ -119,7 +154,6 @@ public class SvgPlugin extends JavaPlugin implements Platform {
 
         if (service == null) {
             logger.severe("No Voice Chat service found. Disabling plugin.");
-            SvgCore.disable();
             return null;
         }
 
@@ -147,6 +181,6 @@ public class SvgPlugin extends JavaPlugin implements Platform {
 
     @Override
     public boolean isDependencyEnabled(String name) {
-        return Bukkit.getPluginManager().isPluginEnabled(name);
+        return dependencies.contains(name);
     }
 }

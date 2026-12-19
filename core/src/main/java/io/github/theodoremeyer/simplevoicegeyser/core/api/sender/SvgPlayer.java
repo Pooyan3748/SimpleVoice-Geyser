@@ -44,4 +44,39 @@ public abstract class SvgPlayer extends Sender {
      * @return the Player
      */
     public abstract Object getPlayer();
+
+    /**
+     * Schedule work for this login.
+     * @param action player work on the owning thread
+     * @param rejected cleanup that requires no player access
+     */
+    public void execute(Runnable action, Runnable rejected) {
+        if (isOnline()) action.run();
+        else rejected.run();
+    }
+
+    /**
+     * Schedule best-effort work.
+     * @param action player work on the owning thread
+     */
+    public final void execute(Runnable action) {
+        execute(action, () -> {});
+    }
+
+    /**
+     * Check thread ownership.
+     * @return whether live player access is allowed
+     */
+    public boolean ownsPlayer() { return true; }
+
+    /**
+     * Read the last published position.
+     * @return an immutable sample or null
+     */
+    public io.github.theodoremeyer.simplevoicegeyser.core.audio.AudioPosition audioPosition() {
+        return null;
+    }
+
+    /** Retire pending work when a player leaves or the plugin shuts down. */
+    public void retire() {}
 }

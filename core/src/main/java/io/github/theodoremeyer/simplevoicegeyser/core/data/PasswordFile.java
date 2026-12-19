@@ -48,7 +48,7 @@ final class PasswordFile {
                  } else {
                      logger.error("Failed to create accounts file");
                  }
-                save();
+                save(data);
             } catch (IOException e) {
                 logger.error("Failed to create accounts file", e);
             }
@@ -83,7 +83,7 @@ final class PasswordFile {
             }
 
         } catch (Exception e) {
-            logger.error("Failed to load accounts file", e);
+            throw new IllegalStateException("Cannot safely load " + file, e);
         }
     }
 
@@ -91,12 +91,11 @@ final class PasswordFile {
     // SAVE (atomic)
     // =========================
 
-    synchronized void save() {
+    private void save(Map<UUID, UserCredentials> snapshot) {
         try (Writer writer = new FileWriter(tempFile)) {
-            GSON.toJson(data, writer);
+            GSON.toJson(snapshot, writer);
         } catch (IOException e) {
-            logger.error("Failed writing temp accounts file", e);
-            return;
+            throw new java.io.UncheckedIOException("Failed writing temp accounts file", e);
         }
 
         try {
@@ -107,7 +106,7 @@ final class PasswordFile {
                     StandardCopyOption.ATOMIC_MOVE
             );
         } catch (IOException e) {
-            logger.error("Failed atomic replace of accounts file", e);
+            throw new java.io.UncheckedIOException("Failed atomic replace of accounts file", e);
         }
     }
 
@@ -136,22 +135,24 @@ final class PasswordFile {
         return usernameIndex.get(username.toLowerCase(Locale.ROOT));
     }
 
-    void set(UUID uuid, String username, String bcryptHash) {
+    synchronized void set(UUID uuid, String username, String bcryptHash) {
 
         String normalized = username.toLowerCase(Locale.ROOT);
+
+        UserCredentials cred = new UserCredentials(username, bcryptHash);
+        Map<UUID, UserCredentials> snapshot = new java.util.HashMap<>(data);
+        snapshot.put(uuid, cred);
+        // Only publish credentials after the atomic disk replacement succeeds.
+        save(snapshot);
 
         // remove old username mapping if overwriting
         UserCredentials existing = data.get(uuid);
         if (existing != null) {
-            usernameIndex.remove(existing.username.toLowerCase(Locale.ROOT));
+            usernameIndex.remove(existing.username.toLowerCase(Locale.ROOT), uuid);
         }
-
-        UserCredentials cred = new UserCredentials(username, bcryptHash);
 
         data.put(uuid, cred);
         usernameIndex.put(normalized, uuid);
-
-        save();
     }
 
     void cleanup() {

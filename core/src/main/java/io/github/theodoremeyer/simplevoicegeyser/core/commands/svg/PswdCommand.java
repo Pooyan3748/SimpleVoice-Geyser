@@ -8,13 +8,12 @@ import io.github.theodoremeyer.simplevoicegeyser.core.commands.CommandArgs;
 import io.github.theodoremeyer.simplevoicegeyser.core.commands.SubCommand;
 import io.github.theodoremeyer.simplevoicegeyser.core.geyser.FormHandler;
 import io.github.theodoremeyer.simplevoicegeyser.core.geyser.GeyserHook;
-import io.github.theodoremeyer.simplevoicegeyser.core.server.servlets.JettyWebSocket;
 
 import java.util.UUID;
 
 /**
  * represents /svg pswd
- * TODO: Secure from seeing password in logs
+ * The platform may log commands. Bedrock players can use the password form.
  */
 public final class PswdCommand implements SubCommand {
 
@@ -55,7 +54,7 @@ public final class PswdCommand implements SubCommand {
 
         if (password == null || password.isBlank()) {
             UUID uuid = player.getUniqueId();
-            if (GeyserHook.isBedrock(uuid) != null && GeyserHook.isBedrock(uuid)) {
+            if (Boolean.TRUE.equals(GeyserHook.isBedrock(uuid))) {
                 formHandler.setPassword(player);
             } else {
                 sender.sendMessage(SvgCore.getPrefix() + SvgColor.RED +
@@ -65,7 +64,7 @@ public final class PswdCommand implements SubCommand {
         }
 
         SvgCore.getPasswordManager().setPassword(player, password);
-        JettyWebSocket.AUTHENTICATOR.clearFailures(player.getName());
+
         return true;
     }
 }

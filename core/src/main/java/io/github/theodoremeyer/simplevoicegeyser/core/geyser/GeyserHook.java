@@ -13,7 +13,7 @@ import java.util.UUID;
  */
 public final class GeyserHook {
 
-    private static FormHandler formHandler = null;
+    private static volatile FormHandler formHandler = null;
 
     /**
      * Block class from being made, as it is static util
@@ -100,4 +100,7 @@ public final class GeyserHook {
             formHandler = new FormHandler(SvgCore.getGroupManager());
         }
     }
+
+    /** Release the previous server's group manager. */
+    public static void clear() { formHandler = null; }
 }

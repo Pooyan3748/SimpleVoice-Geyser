@@ -1,5 +1,7 @@
 package io.github.theodoremeyer.simplevoicegeyser.spigotmc.impl;
 
+import io.github.theodoremeyer.simplevoicegeyser.spigotmc.SvgPlugin;
+import io.github.theodoremeyer.simplevoicegeyser.spigotmc.impl.sender.BukkitPlayer;
 import io.github.theodoremeyer.simplevoicegeyser.core.SvgCore;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.sender.Sender;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.sender.SvgPlayer;
@@ -24,15 +26,22 @@ public class SvgCommand implements CommandExecutor, TabCompleter {
                              @NonNull String s, String @NonNull [] args) {
 
         if (sender instanceof Player p) {
-            SvgPlayer player = SvgCore.getPlayerManager().getPlayer(p.getUniqueId());
-
-            if (player == null) {
-                sender.sendMessage("Unable to find the SvgPlayer instance for you. Please try again.");
+            if (!((SvgPlugin) SvgCore.getPlatform()).tasks().owned(p)) {
+                String[] captured = args.clone();
+                for (SvgPlayer candidate : SvgCore.getPlayerManager().getAllPlayers()) {
+                    if (candidate instanceof BukkitPlayer login && login.represents(p)) {
+                        login.execute(() -> onCommand(login, captured));
+                        break;
+                    }
+                }
                 return true;
             }
-
-            return onCommand(player, args);
-
+            SvgPlayer player = SvgCore.getPlayerManager().getPlayer(p.getUniqueId());
+            if (player instanceof BukkitPlayer login && login.represents(p) && login.isOnline()) {
+                return onCommand(login, args);
+            }
+            p.sendMessage("Unable to find the SvgPlayer instance for you. Please try again.");
+            return true;
         } else if (sender instanceof ConsoleCommandSender) {
             return onCommand(new BukkitConsole(), args);
         } else {
@@ -94,7 +103,6 @@ public class SvgCommand implements CommandExecutor, TabCompleter {
     }
 
     //Password Security
-    //TODO: Figure out how to hide the pswd command args from console.
     public boolean sendPasswordSecurityWarning(CommandArgs args) {
 
         if (!args.sub().equalsIgnoreCase("pswd") || !(args.getSender() instanceof SvgPlayer p)) return true;
@@ -131,6 +139,7 @@ public class SvgCommand implements CommandExecutor, TabCompleter {
     public List<String> onTabComplete(@NonNull CommandSender sender, @NonNull Command command,
                                       @NonNull String alias, String[] args) {
 
+        if (args.length == 0) return List.of();
         if (args.length == 1) {
             return suggestSubcommands(args[0], sender);
         }
@@ -145,7 +154,9 @@ public class SvgCommand implements CommandExecutor, TabCompleter {
 
     private List<String> suggestSubcommands(String input, CommandSender sender) {
         List<String> suggestions = new ArrayList<>(filter(input, List.of("help", "lgroup", "pswd", "jgroup", "cgroup")));
-        if (sender.hasPermission("svg.admin")) {
+        if (sender instanceof ConsoleCommandSender ||
+                sender instanceof Player player && ((SvgPlugin) SvgCore.getPlatform()).tasks().owned(player)
+                        && player.hasPermission("svg.admin")) {
             suggestions.addAll(filter(input, List.of("checkUpdate", "reload")));
         }
         return suggestions;

@@ -6,113 +6,118 @@ import io.github.theodoremeyer.simplevoicegeyser.core.audio.AudioSessionNegotiat
 import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.compatibility.ClientIdentity;
 import org.eclipse.jetty.websocket.api.Session;
 
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * The authoritative manager for all active websocket/voice connections.
- * This is the ONLY source of truth for connected clients.
- */
+/** Owns connection identities. Never do voice or network work while holding the registry lock. */
 public final class ConnectionManager {
+    private final Map<UUID, SvgConnection> connections = new ConcurrentHashMap<>();
+    private boolean stopping;
 
-    private final Map<UUID, SvgConnection> connections =
-            new ConcurrentHashMap<>();
-
-    /**
-     * No arg Constructor
-     */
+    /** Create an empty, accepting registry. */
     public ConnectionManager() {}
 
     /**
-     * Connect a Session, and hold Identity and AudioSessionNegotiation for the player.
-     * @param session Session to connect
-     * @param player player Session represents
-     * @param audioNegotiation the negotiation session
-     * @param clientIdentity Client's Identity
-     * @return the SvgConnection
+     * Replace any previous voice connection.
+     * @param session open web socket
+     * @param player owning login
+     * @param negotiation audio protocol state
+     * @param identity accepted client identity
+     * @return registered session awaiting authentication
      */
-    public SvgConnection connect(
-            Session session,
-            SvgPlayer player,
-            AudioSessionNegotiation audioNegotiation,
-            ClientIdentity clientIdentity
-    ) {
+    public SvgConnection connect(Session session, SvgPlayer player, AudioSessionNegotiation negotiation,
+                                 ClientIdentity identity) {
+        return connect(session, player, negotiation, identity, new Outbound(session));
+    }
 
-        SvgConnection oldConnection = connections.remove(player.getUniqueId());
-
-        if (oldConnection != null) {
-            SvgCore.getLogger().debug(
-                    "ConnectionManager: Replacing existing connection for: " + player.getUniqueId()
-            );
-
-            oldConnection.disconnect(
-                    ConnectionStates.DisconnectCodes.REPLACED.getCode(),
-                    "Replaced by new session"
-            );
+    /**
+     * Replace a session using its existing serialized output.
+     * @param session open web socket
+     * @param player owning login
+     * @param negotiation audio protocol state
+     * @param identity accepted client identity
+     * @param out socket writer
+     * @return registered session awaiting authentication
+     */
+    public SvgConnection connect(Session session, SvgPlayer player, AudioSessionNegotiation negotiation,
+                                 ClientIdentity identity, Outbound out) {
+        SvgConnection fresh = new SvgConnection(session, player, negotiation, identity, out);
+        SvgConnection old;
+        synchronized (this) {
+            if (stopping || !session.isOpen() || !player.isOnline()) {
+                throw new IllegalStateException("Player or websocket is no longer available");
+            }
+            old = connections.put(fresh.getUuid(), fresh);
         }
-
-        SvgConnection connection = new SvgConnection(session, player, audioNegotiation, clientIdentity);
-        connections.put(player.getUniqueId(), connection);
-
-        SvgCore.getLogger().info(
-                "[ConnectionManager] Connected: " + player.getName() + " (" + player.getUniqueId() + ")"
-        );
-
-        return connection;
+        if (old != null) {
+            old.suspendVoice();
+            old.disconnect(ConnectionStates.DisconnectCodes.REPLACED.getCode(), "Replaced by new session");
+        }
+        return fresh;
     }
 
     /**
-     * Get the Connection by Uuid
-     * @param uuid player's uuid
-     * @return the Connection if found
+     * Look up the current session.
+     * @param uuid account identifier
+     * @return session or null
      */
-    public SvgConnection get(UUID uuid) {
-        return connections.get(uuid);
-    }
+    public SvgConnection get(UUID uuid) { return connections.get(uuid); }
 
     /**
-     * Disconnnect a Client Connection
-     * @param uuid player's Uuid
-     * @param code Code
-     * @param reason Reason
+     * Disconnect only the matching session.
+     * @param uuid account identifier
+     * @param code close status
+     * @param reason explanation for the client
      */
     public void disconnect(UUID uuid, int code, String reason) {
-        SvgConnection connection = connections.remove(uuid);
-
-        if (connection == null) {
-            return;
-        }
-
-        connection.disconnect(code, reason);
-
-        SvgCore.getLogger().info(
-                "[ConnectionManager] Disconnected: " + uuid + " (" + reason + ")"
-        );
+        disconnect(get(uuid), code, reason);
     }
 
     /**
-     * Remove a connection after the websocket close has already been sent.
-     * @param connection the connection to remove
+     * Disconnect only the matching session.
+     * @param expected session observed by the caller
+     * @param code close status
+     * @param reason explanation for the client
+     */
+    public void disconnect(SvgConnection expected, int code, String reason) {
+        if (expected != null && connections.get(expected.getUuid()) == expected) {
+            expected.disconnect(code, reason);
+        }
+    }
+
+    /**
+     * Remove a closed session without touching its successor.
+     * @param connection session to remove
      */
     public void remove(SvgConnection connection) {
-        if (connection == null) {
-            return;
-        }
-
-        UUID uuid = connection.getUuid();
-        connections.computeIfPresent(uuid, (ignored, current) -> current != connection ? current : null);
+        if (connection != null) connections.remove(connection.getUuid(), connection);
     }
 
-    /**
-     * Disconnect all Connections
-     */
-    public void disconnectAll() {
-        for (SvgConnection connection : connections.values()) {
-            connection.disconnect(1001, "Server shutting down");
+    /** Close sessions bound to the stopped voice server. */
+    public void voiceStopped() {
+        for (SvgConnection connection : List.copyOf(connections.values())) {
+            connection.disconnect(1001, "Voice server stopped");
         }
+    }
 
-        connections.clear();
+    /** Stop accepting connections and close every session. */
+    public void disconnectAll() {
+        List<SvgConnection> removed;
+        synchronized (this) {
+            stopping = true;
+            removed = List.copyOf(connections.values());
+            connections.clear();
+        }
+        for (SvgConnection connection : removed) {
+            try {
+                connection.suspendVoice();
+                connection.disconnect(1001, "Server shutting down");
+            } catch (RuntimeException e) {
+                SvgCore.getLogger().error("Connection shutdown failed for " + connection.getUuid(), e);
+            }
+        }
         SvgCore.getLogger().info("[ConnectionManager] Disconnected all clients");
     }
 }

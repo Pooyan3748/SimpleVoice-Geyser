@@ -1,5 +1,6 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.update;
 
+import io.github.theodoremeyer.simplevoicegeyser.core.HttpRequests;
 import io.github.theodoremeyer.simplevoicegeyser.core.SvgCore;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.Platform;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.chat.SvgLogger;
@@ -26,7 +27,18 @@ public final class UpdateChecker {
     private static final URI DOWNLOAD_URL =
             URI.create("https://modrinth.com/plugin/simplevoice-geyser");
 
-    private static final HttpClient HTTP = HttpClient.newHttpClient();
+    private static HttpRequests http;
+
+    private static synchronized HttpRequests client() {
+        if (http == null) http = new HttpRequests(HttpClient.newHttpClient());
+        return http;
+    }
+
+    /** Stop outstanding update requests. */
+    public static synchronized void shutdown() {
+        if (http != null) http.stop();
+        http = null;
+    }
 
     private final String buildID;
     private final SemanticVersion currentVersion;
@@ -65,7 +77,7 @@ public final class UpdateChecker {
                 .GET()
                 .build();
 
-        return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        return client().send(request)
                 .thenApply(HttpResponse::body)
                 .thenApply(this::findLatestVersion)
                 .thenAccept(this::handleResult)

@@ -1,5 +1,6 @@
 package io.github.theodoremeyer.simplevoicegeyser.core;
 
+import io.github.theodoremeyer.simplevoicegeyser.core.api.data.SvgFile;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.Platform;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.chat.SvgLogger;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.data.DataType;
@@ -27,7 +28,7 @@ public final class SvgCore {
      * The interface to server platform
      */
     public final Platform platform;
-    private static SvgCore instance;
+    private static volatile SvgCore instance;
 
     /**
      * Version of the plugin.
@@ -45,17 +46,18 @@ public final class SvgCore {
     /**
      * Config system
      */
-    private final SvgConfig config;
-    private VoiceChatBridge vcBridge;
+    private volatile SvgConfig config;
+    private Runnable closeGeyser;
+    private volatile VoiceChatBridge vcBridge;
     private final ConnectionManager connectionManager;
     private JettyServer jettyServer;
     private final PlayerManager playerManager;
-    private GroupManager groupManager;
+    private volatile GroupManager groupManager;
     private PlayerVcPswd playerVcPswd;
     private final JoinMessageHandler joinMessageHandler;
     private Command command;
     private final AudioByteCompiler audioByteCompiler;
-    private State state = State.NEW;
+    private volatile State state = State.NEW;
 
     /**
      * Create the Core engine running the project
@@ -63,6 +65,12 @@ public final class SvgCore {
      */
     public SvgCore(Platform platform) {
         this.platform = platform;
+        new AudioThread();
+        this.playerManager = new PlayerManager();
+        this.joinMessageHandler = new JoinMessageHandler();
+        this.connectionManager = new ConnectionManager();
+        this.audioByteCompiler = new AudioByteCompiler();
+        // Configuration migrations log through the platform during construction.
         instance = this;
         this.config = new SvgConfig(platform.getFile(DataType.CONFIG));
 
@@ -70,12 +78,6 @@ public final class SvgCore {
         if (Boolean.TRUE.equals(checkUpdate)) {
             new UpdateChecker(VERSION, BUILD_ID, platform).check();
         }
-
-        new AudioThread();
-        this.playerManager = new PlayerManager();
-        this.joinMessageHandler = new JoinMessageHandler();
-        this.connectionManager = new ConnectionManager();
-        this.audioByteCompiler = new AudioByteCompiler();
     }
 
     private static SvgCore getInstance() {
@@ -111,10 +113,6 @@ public final class SvgCore {
                 getLogger().warning("Audio legacy fallback is enabled. This is recommended during svg-v2 transition only.");
             }
 
-            this.jettyServer = new JettyServer(host, port);
-            this.jettyServer.start();
-            getLogger().info("Jetty server started on port: " + port);
-
             this.vcBridge = platform.registerVcBridge();
             if (this.vcBridge == null) {
                 getLogger().severe("Failed to register VoiceChatBridge.");
@@ -127,19 +125,24 @@ public final class SvgCore {
             }
 
             this.groupManager = new GroupManager(vcBridge);
+            vcBridge.attach(groupManager);
             GeyserHook.createFormHandler();
             this.command = new Command(groupManager, this);
 
             if (GeyserHook.isGeyser()) {
-                new GeyserEventHook();
+                closeGeyser = new GeyserEventHook()::close;
             } else {
                 getLogger().warning("Geyser is not installed. Skipping Bedrock events.");
             }
 
+            this.jettyServer = new JettyServer(host, port);
+            this.jettyServer.start();
+            getLogger().info("Jetty server started on port: " + port);
+
             state = State.RUNNING;
             return true;
-        } catch (Exception e) {
-            getLogger().severe("Init failed: " + e.getMessage());
+        } catch (Exception | LinkageError e) {
+            getLogger().error("Init failed", e);
 
             state = State.FAILED;
             shutdown();
@@ -167,7 +170,16 @@ public final class SvgCore {
         }
 
         state = State.SHUTDOWN;
+        if (closeGeyser != null) {
+            try { closeGeyser.run(); }
+            catch (RuntimeException | LinkageError error) { getLogger().error("Could not unsubscribe Geyser", error); }
+            closeGeyser = null;
+        }
+        if (vcBridge != null) vcBridge.stop();
+        playerManager.shutdown();
         connectionManager.disconnectAll();
+        io.github.theodoremeyer.simplevoicegeyser.core.proxy.ProxyControlClient.shutdown();
+        UpdateChecker.shutdown();
 
         try {
             if (jettyServer != null) {
@@ -185,10 +197,19 @@ public final class SvgCore {
             playerVcPswd.shutdown();
         }
 
-        vcBridge = null;
         jettyServer = null;
-        groupManager = null;
-        command = null;
+        GeyserHook.clear();
+    }
+
+    /** Serialize migrations while keeping existing readers on a complete settings tree. */
+    public static void reloadConfig() {
+        SvgCore core = getInstance();
+        SvgFile file = core.platform.getFile(DataType.CONFIG);
+        synchronized (file) {
+            if (core.state != State.RUNNING) return;
+            core.config = file.reloaded();
+            getLogger().setDebug(core.config.DEBUG.get());
+        }
     }
 
     /**

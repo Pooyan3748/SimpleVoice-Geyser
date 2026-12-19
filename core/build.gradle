@@ -154,3 +154,10 @@ sourceSets.main.java.srcDir(
 tasks.compileJava.dependsOn(tasks.generateBuildInfo)
 tasks.sourcesJar.dependsOn(tasks.generateBuildInfo)
 tasks.javadocJar.dependsOn(tasks.generateBuildInfo)
+
+// Geyser is a server-provided Java 21 API, not a component of the shaded
+// Bukkit JAR. Keep its compile classpath on the server JDK even when
+// emitting class files that the older Folia converter can inspect.
+configurations.compileClasspath {
+    attributes.attribute(org.gradle.api.attributes.java.TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 21)
+}

@@ -19,14 +19,14 @@ public record ConfigKey<T>(SvgConfig config, String path, T def) {
     public T get() {
         SvgFile file = config.getFile();
 
-        Object value = switch (def) {
-            case String s -> file.getString(path, s);
-            case Integer i -> file.getInt(path, i);
-            case Boolean b -> file.getBoolean(path, b);
-            case Double d -> file.getDouble(path, d);
-            case List<?> list -> file.getStringList(path, list.stream().map(String::valueOf).toList());
-            default -> throw new IllegalStateException("Unsupported type: " + def.getClass());
-        };
+        Object value;
+        if (def instanceof String s) value = file.getString(path, s);
+        else if (def instanceof Integer i) value = file.getInt(path, i);
+        else if (def instanceof Boolean b) value = file.getBoolean(path, b);
+        else if (def instanceof Double d) value = file.getDouble(path, d);
+        else if (def instanceof List<?> list) {
+            value = file.getStringList(path, list.stream().map(String::valueOf).toList());
+        } else throw new IllegalStateException("Unsupported default for " + path);
 
         if (value == null) return def;
         return (T) value;

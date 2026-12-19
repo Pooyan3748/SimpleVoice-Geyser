@@ -41,38 +41,35 @@ public final class ConnectionAuthenticator {
     }
 
     /**
-     * Attempts to authenticate a websocket client.
-     * <p>
-     * This method NEVER throws user-facing auth failures.
-     * It returns structured responses instead.
-     * <p>
-     * Exceptions are reserved for unexpected server faults.
-     *
-     * @param username username
-     * @param password password
-     * @return auth response
+     * Authenticate synchronously on the owning player thread.
+     * @param username submitted account name
+     * @param password submitted password
+     * @return authorization result
      */
-    public AuthResponse authenticate(
-            String username,
-            String password
-    ) {
+    public AuthResponse authenticate(String username, String password) {
         return authenticate(username, password, null);
     }
 
     /**
-     * Attempts to authenticate a websocket client.
-     *
-     * @param username username
-     * @param password password
-     * @param proxyToken optional proxy-auth token
-     * @return auth response
+     * Authenticate synchronously on the owning player thread.
+     * @param username submitted account name
+     * @param password submitted password
+     * @param proxyToken optional proxy assertion
+     * @return authorization result
      */
-    public AuthResponse authenticate(
-            String username,
-            String password,
-            String proxyToken
-    ) {
+    public AuthResponse authenticate(String username, String password, String proxyToken) {
+        AuthResponse result = credentials(username, password, proxyToken);
+        return result.success() ? authorize(result, username) : result;
+    }
 
+    /**
+     * Verify credentials off the tick thread without accessing the live player.
+     * @param username submitted account name
+     * @param password submitted password
+     * @param proxyToken optional proxy assertion
+     * @return candidate for owner authorization or a failure
+     */
+    public AuthResponse credentials(String username, String password, String proxyToken) {
         try {
 
             username = normalizeUsername(username);
@@ -87,20 +84,15 @@ public final class ConnectionAuthenticator {
             String authKey = username.toLowerCase(Locale.ROOT);
 
             if (proxyToken != null && !proxyToken.isBlank()) {
-                if (!isProxyTokenAuthenticationConfigured()) {
+                var config = SvgCore.getConfig();
+                String secret = config.PROXY_SHARED_SECRET.get();
+                if (!config.PROXY_ENABLED.get() || secret == null || secret.isBlank()) {
                     return AuthResponse.failure(
                             "Proxy authentication is disabled or not configured."
                     );
                 }
 
-                AuthResponse proxyAuth = authenticateProxy(username, proxyToken);
-
-                if (!proxyAuth.success()) {
-                    return proxyAuth;
-                }
-
-                authRateLimiter.reset(authKey);
-                return proxyAuth;
+                return authenticateProxy(username, proxyToken, secret);
             }
 
             if (!authRateLimiter.allow(authKey)) {
@@ -114,14 +106,8 @@ public final class ConnectionAuthenticator {
             PlayerVcPswd passwordManager = SvgCore.getPasswordManager();
             UUID uuid = passwordManager.getUUID(username);
 
-            // Generic auth failure response
-            if (uuid == null ||
-                    !passwordManager.isPasswordSet(username) ||
-                    !passwordManager.validatePassword(
-                            username,
-                            password
-                    )) {
-
+            SvgPlayer player = uuid == null ? null : SvgCore.getPlayerManager().getPlayer(uuid);
+            if (uuid == null || !passwordManager.validatePassword(uuid, username, password)) {
                 authRateLimiter.recordFailure(authKey);
 
                 return AuthResponse.failure(
@@ -129,45 +115,8 @@ public final class ConnectionAuthenticator {
                 );
             }
 
-            AuthResponse bedrockResult =
-                    validateBedrock(uuid, authKey);
-
-            if (!bedrockResult.success()) {
-                return bedrockResult;
-            }
-
-            SvgPlayer player =
-                    SvgCore.getPlayerManager()
-                            .getPlayer(uuid);
-
-            if (player == null) {
-
-                return AuthResponse.failure(
-                        "Timeout: You didn’t join the server in time."
-                );
-            }
-
-            AuthResponse permissionResult =
-                    validatePermissions(player);
-
-            if (!permissionResult.success()) {
-                return permissionResult;
-            }
-
-            AuthResponse voiceChatResult =
-                    validateVoiceChat(uuid);
-
-            if (!voiceChatResult.success()) {
-                return voiceChatResult;
-            }
-
-            authRateLimiter.reset(authKey);
-
-            return AuthResponse.success(
-                    uuid,
-                    player
-            );
-
+            if (player == null) return AuthResponse.failure("Timeout: You didn’t join the server in time.");
+            return AuthResponse.success(uuid, player);
         } catch (Exception e) {
 
             SvgCore.getLogger().error("Authenticator: Unexpected authentication failure", e);
@@ -178,8 +127,7 @@ public final class ConnectionAuthenticator {
         }
     }
 
-    private AuthResponse authenticateProxy(String username, String proxyToken) {
-        String secret = SvgCore.getConfig().PROXY_SHARED_SECRET.get();
+    private AuthResponse authenticateProxy(String username, String proxyToken, String secret) {
         ProxyAuthToken.Claims claims = ProxyAuthToken.validate(proxyToken, secret);
         if (claims == null) {
             return AuthResponse.failure("Proxy authentication failed.");
@@ -194,46 +142,32 @@ public final class ConnectionAuthenticator {
             return AuthResponse.failure("Timeout: You didn’t join the server in time.");
         }
 
-        AuthResponse bedrockResult = validateBedrock(claims.uuid(), username.toLowerCase(Locale.ROOT));
-        if (!bedrockResult.success()) {
-            return bedrockResult;
-        }
-
-        AuthResponse permissionResult = validatePermissions(player);
-        if (!permissionResult.success()) {
-            return permissionResult;
-        }
-
-        AuthResponse voiceChatResult = validateVoiceChat(claims.uuid());
-        if (!voiceChatResult.success()) {
-            return voiceChatResult;
-        }
-
         return AuthResponse.success(claims.uuid(), player);
     }
 
     /**
-     * Checks whether proxy token authentication is enabled and configured.
-     *
-     * @return true if proxy token authentication may be attempted
+     * Check the live login, permissions and installed voice mod on its owner.
+     * @param candidate verified credentials
+     * @param username submitted account name
+     * @return final authorization result
      */
-    private boolean isProxyTokenAuthenticationConfigured() {
-        if (!SvgCore.getConfig().PROXY_ENABLED.get()) {
-            return false;
+    public AuthResponse authorize(AuthResponse candidate, String username) {
+        SvgPlayer player = candidate.player();
+        if (player == null || !player.ownsPlayer() || !player.isOnline()
+                || SvgCore.getPlayerManager().getPlayer(candidate.uuid()) != player) {
+            return AuthResponse.failure("Timeout: Player is no longer connected.");
         }
-
-        String secret = SvgCore.getConfig().PROXY_SHARED_SECRET.get();
-
-        return secret != null && !secret.isBlank();
+        String key = normalizeUsername(username).toLowerCase(Locale.ROOT);
+        AuthResponse bedrock = validateBedrock(candidate.uuid(), key);
+        if (!bedrock.success()) return bedrock;
+        AuthResponse permissions = validatePermissions(player);
+        if (!permissions.success()) return permissions;
+        AuthResponse voice = validateVoiceChat(candidate.uuid());
+        if (!voice.success()) return voice;
+        authRateLimiter.reset(key);
+        return candidate;
     }
 
-    /**
-     * Validates geyser/bedrock restrictions.
-     *
-     * @param uuid player uuid
-     * @param authKey auth key
-     * @return auth response
-     */
     private AuthResponse validateBedrock(
             UUID uuid,
             String authKey
@@ -302,7 +236,8 @@ public final class ConnectionAuthenticator {
             UUID uuid
     ) {
 
-        if (SvgCore.getBridge().getVcServerApi() == null) {
+        var api = SvgCore.getBridge().getVcServerApi();
+        if (api == null) {
             SvgCore.getLogger().warning(
                     "[Authenticator] VoiceChatServerApi is null."
             );
@@ -313,7 +248,7 @@ public final class ConnectionAuthenticator {
         }
 
         VoicechatConnection connection =
-                SvgCore.getBridge().getVcServerApi().getConnectionOf(uuid);
+                api.getConnectionOf(uuid);
 
         if (connection == null) {
             return AuthResponse.failure(

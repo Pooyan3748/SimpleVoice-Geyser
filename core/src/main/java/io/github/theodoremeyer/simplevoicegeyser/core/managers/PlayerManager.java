@@ -70,43 +70,65 @@ public final class PlayerManager {
      * @param player the player to add
      */
     public void addPlayer(SvgPlayer player) {
-        players.put(player.getUniqueId(), player);
-        playersByName.put(player.getName(), player);
+        SvgPlayer previous;
+        synchronized (this) {
+            if (stopped) { player.retire(); return; }
+            previous = players.put(player.getUniqueId(), player);
+            if (previous != null) playersByName.remove(previous.getName(), previous);
+            playersByName.put(player.getName(), player);
+        }
+        if (previous != null && previous != player) {
+            previous.retire();
+            SvgConnection connection = SvgCore.getConnectionManager().get(previous.getUniqueId());
+            if (connection != null && connection.getPlayer() == previous) {
+                connection.suspendVoice();
+                connection.disconnect(ConnectionStates.DisconnectCodes.REPLACED.getCode(), "Replaced by new login");
+            }
+        }
+    }
+
+    private boolean stopped;
+
+    /** Cancel scheduled work and invalidate every pending login. */
+    public void shutdown() {
+        java.util.List<SvgPlayer> snapshot;
+        synchronized (this) {
+            stopped = true;
+            snapshot = java.util.List.copyOf(players.values());
+            players.clear();
+            playersByName.clear();
+        }
+        for (SvgPlayer player : snapshot) {
+            try { player.retire(); }
+            catch (RuntimeException failure) { SvgCore.getLogger().error("Failed to retire player", failure); }
+        }
     }
 
     /**
-     * remove a player
-     * Used when player leaves server
-     * @param player the player to remove
-     * @return completion of the asynchronous proxy-state check and connection handling
+     * Retire exactly one login and notify the proxy.
+     * @param player login leaving the server
+     * @return completion of the proxy update
      */
     public CompletableFuture<Void> removePlayer(SvgPlayer player) {
         UUID uuid = player.getUniqueId();
-        SvgConnection connection = SvgCore.getConnectionManager().get(uuid);
-
-        players.remove(uuid, player);
-        playersByName.remove(player.getName(), player);
-
-        return ProxyControlClient.updatePlayerState(uuid, player.getName(), false)
-                .thenAccept(proxyState -> {
-                    // A reconnect may have replaced this player's voice connection while the request was pending.
-                    if (SvgCore.getConnectionManager().get(uuid) != connection) {
-                        return;
-                    }
-
-                    if (proxyState.changingServer()) {
-                        if (connection != null) {
-                            connection.sendStatus("Changing server");
-                        }
-                        return;
-                    }
-
-                    SvgCore.getConnectionManager().disconnect(
-                            uuid,
-                            ConnectionStates.DisconnectCodes.PLAYER_LEAVE.getCode(),
-                            "Player left the game."
-                    );
-                });
+        var manager = SvgCore.getConnectionManager();
+        SvgConnection connection;
+        synchronized (this) {
+            if (!players.remove(uuid, player)) return CompletableFuture.completedFuture(null);
+            playersByName.remove(player.getName(), player);
+            connection = manager.get(uuid);
+        }
+        player.retire();
+        if (connection != null && connection.getPlayer() == player) connection.suspendVoice();
+        return ProxyControlClient.updatePlayerState(uuid, player.getName(), false).thenAccept(state -> {
+            if (connection == null || connection.getPlayer() != player || manager.get(uuid) != connection) return;
+            if (state.changingServer()) {
+                connection.sendStatus("Changing server");
+            } else {
+                manager.disconnect(connection, ConnectionStates.DisconnectCodes.PLAYER_LEAVE.getCode(),
+                        "Player left the game.");
+            }
+        });
     }
 
     // Is Player Online

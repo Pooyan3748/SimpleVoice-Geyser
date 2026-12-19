@@ -14,6 +14,7 @@ import java.util.UUID;
 public final class GeyserEventHook implements EventRegistrar {
 
     private final FormHandler formHandler;
+    private volatile boolean listening;
 
     /**
      * Start Event Listener
@@ -27,6 +28,7 @@ public final class GeyserEventHook implements EventRegistrar {
             return;
         }
 
+        listening = true;
         GeyserApi.api().eventBus().subscribe(
                 this,
                 ClientEmoteEvent.class,
@@ -40,6 +42,7 @@ public final class GeyserEventHook implements EventRegistrar {
      */
     public void onEmote(ClientEmoteEvent event) {
 
+        if (!listening) return;
         UUID uuid = event.connection().playerUuid();
         String playerName = event.connection().name();
 
@@ -57,6 +60,16 @@ public final class GeyserEventHook implements EventRegistrar {
             return;
         }
 
-        formHandler.openCommand(player);
+        player.execute(() -> {
+            if (listening && SvgCore.getConfig().USE_EMOTE.get()) formHandler.openCommand(player);
+        });
+    }
+
+    /** Unsubscribe this registrar only. */
+    public void close() {
+        if (listening) {
+            listening = false;
+            GeyserApi.api().eventBus().unregisterAll(this);
+        }
     }
 }

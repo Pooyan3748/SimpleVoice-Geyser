@@ -1,5 +1,6 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.server.servlets;
 
+import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.Outbound;
 import io.github.theodoremeyer.simplevoicegeyser.core.SvgCore;
 import io.github.theodoremeyer.simplevoicegeyser.core.audio.AudioSessionNegotiation;
 import io.github.theodoremeyer.simplevoicegeyser.core.audio.AudioTransportMode;
@@ -12,7 +13,6 @@ import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.api.annotations.*;
 import org.json.JSONObject;
 
-import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 
@@ -34,14 +34,44 @@ public final class JettyWebSocket {
 
     private static final PacketHandler packetHandler = new PacketHandler();
 
-    private Session session;
-    private SvgConnection connection;
+    private volatile Session session;
+    private Outbound outbound;
+    private boolean joining;
+    private boolean terminated;
+
+    /**
+     * Get the single ordered writer.
+     * @return writer associated with this socket
+     */
+    public synchronized Outbound output() {
+        if (outbound == null) outbound = new Outbound(session);
+        return outbound;
+    }
+
+    /**
+     * Reserve the pending authentication slot.
+     * @return whether this request acquired the slot
+     */
+    public synchronized boolean beginJoin() {
+        if (joining || terminated || connection != null || !session.isOpen()) return false;
+        joining = true;
+        return true;
+    }
+
+    /**
+     * Check for closure while waiting for the owner.
+     * @return whether the join can continue
+     */
+    public synchronized boolean joining() { return joining && !terminated && session.isOpen(); }
+    /** Release the pending authentication slot. */
+    public synchronized void finishJoin() { joining = false; }
+    private volatile SvgConnection connection;
     private long binaryFrameCount = 0;
     private long binaryByteCount = 0;
     private long controlMessageCount = 0;
     private long joinAttemptCount = 0;
     private long capabilityMessageCount = 0;
-    private AudioSessionNegotiation audioNegotiation;
+    private volatile AudioSessionNegotiation audioNegotiation;
 
     /**
      * Create a client connection instance.
@@ -166,6 +196,7 @@ public final class JettyWebSocket {
      */
     @OnWebSocketClose
     public void onClose(int statusCode, String reason) {
+        synchronized (this) { terminated = true; joining = false; }
         SvgCore.getLogger().debug(
                 "WebSocket: Session close status=" + statusCode
                         + " reason=" + reason
@@ -186,7 +217,7 @@ public final class JettyWebSocket {
             );
 
             connection.disconnect(statusCode, reason);
-            SvgCore.getConnectionManager().remove(connection);
+
         } else {
             SvgCore.getLogger().info("[WebSocket] Closed unknown session: " + reason);
         }
@@ -235,18 +266,14 @@ public final class JettyWebSocket {
         json.put("message", message);
         json.put("fatal", fatal);
 
-        try {
-            session.getRemote().sendString(json.toString());
-        } catch (IOException e) {
-            SvgCore.getLogger().debug("WebSocket: Failed to send raw packet", e);
-        }
+        output().text(json.toString());
     }
 
     private void closeWithError(String message) {
         sendRaw(ConnectionStates.MessageType.ERROR, message, true);
         if (session != null && session.isOpen()) {
             try {
-                session.close(ConnectionStates.DisconnectCodes.FATAL_ERROR.getCode(), "server_initialization_failed");
+                output().close(ConnectionStates.DisconnectCodes.FATAL_ERROR.getCode(), "server_initialization_failed");
             } catch (Exception ignored) {
             }
         }
@@ -262,13 +289,7 @@ public final class JettyWebSocket {
             return false;
         }
 
-        try {
-            session.getRemote().sendString(json.toString());
-            return true;
-        } catch (IOException e) {
-            SvgCore.getLogger().debug("WebSocket: Failed to send JSON packet", e);
-            return false;
-        }
+        return output().text(json.toString());
     }
 
     /**
@@ -286,7 +307,7 @@ public final class JettyWebSocket {
         if (session != null && session.isOpen()) {
             sendRaw(ConnectionStates.MessageType.ERROR,
                     "This server requires Opus microphone audio. Use an Opus-capable client.", true);
-            session.close(ConnectionStates.DisconnectCodes.FATAL_ERROR.getCode(),
+            output().close(ConnectionStates.DisconnectCodes.FATAL_ERROR.getCode(),
                     "Opus microphone audio required");
         }
         return false;

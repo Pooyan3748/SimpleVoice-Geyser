@@ -13,7 +13,13 @@ public class SvgListener {
         register();
     }
 
-    public void register() {
+    public final void register() {
+
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
+            for (var player : SvgCore.getPlayerManager().getAllPlayers()) {
+                if (player instanceof FabricPlayer login) login.capture();
+            }
+        });
 
         // JOIN
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
@@ -21,10 +27,11 @@ public class SvgListener {
             ServerPlayer player = handler.player;
 
             FabricPlayer fabricPlayer = new FabricPlayer(player);
+            fabricPlayer.capture();
             SvgCore.getPlayerManager().addPlayer(fabricPlayer);
             SvgCore.getJoinMessageHandler().sendJoinMessage(fabricPlayer)
                     .exceptionally(throwable -> {
-                        SvgCore.getLogger().error("Error sending join message for player " + player.getName().getString(), throwable);
+                        SvgCore.getLogger().error("Error sending join message for player " + fabricPlayer.getName(), throwable);
                         return null;
                     });
         });
@@ -36,7 +43,7 @@ public class SvgListener {
 
             FabricPlayer player = (FabricPlayer) SvgCore.getPlayerManager().getPlayer(uuid);
 
-            if (player != null) {
+            if (player != null && player.getPlayer() == handler.player) {
                 player.isOnline = false;
                 SvgCore.getPlayerManager().removePlayer(player)
                         .exceptionally(throwable -> {

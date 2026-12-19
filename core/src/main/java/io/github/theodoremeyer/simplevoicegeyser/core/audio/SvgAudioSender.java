@@ -1,5 +1,7 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.audio;
 
+import io.github.theodoremeyer.simplevoicegeyser.core.api.sender.SvgPlayer;
+import java.util.concurrent.atomic.AtomicInteger;
 import de.maxhenkel.voicechat.api.VoicechatConnection;
 import de.maxhenkel.voicechat.api.VoicechatServerApi;
 import de.maxhenkel.voicechat.api.audiosender.AudioSender;
@@ -26,6 +28,15 @@ public final class SvgAudioSender {
      * The player's uuid that the audio sender is associated with
      */
     private final UUID playerUuid;
+    private final SvgPlayer player;
+    private final VoicechatConnection connection;
+    private final java.util.function.BooleanSupplier active;
+    private final AtomicInteger inFlight = new AtomicInteger();
+
+    // SVC 2.6.x uses a shared HashMap for its audio senders. Permit concurrent
+    // reads by independent regions, exclude our register/unregister operations.
+    private static final java.util.concurrent.locks.ReentrantReadWriteLock REGISTRY =
+            new java.util.concurrent.locks.ReentrantReadWriteLock();
     /**
      * The audio sender itself
      */
@@ -49,34 +60,62 @@ public final class SvgAudioSender {
                 thread.setDaemon(true);
                 return thread;
             }
-    );
+    ) {
+        @Override protected void terminated() {
+            try { encoder.close(); }
+            catch (RuntimeException error) { SvgCore.getLogger().error("Failed to close encoder", error); }
+        }
+    };
     /** Set before draining the uplink queue so encode/deliver stop using a closing encoder. */
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     /**
-     * Class Constructor. Creates and registers the audio sender
-     * @param serverApi voice chat server api
-     * @param playerUuid uuid of player registering sender for.
+     * Create an uplink from the owning login thread.
+     * @param serverApi active voice server
+     * @param uuid account identifier
      */
-    public SvgAudioSender(VoicechatServerApi serverApi, UUID playerUuid) {
+    public SvgAudioSender(VoicechatServerApi serverApi, UUID uuid) {
+        this(serverApi, java.util.Objects.requireNonNull(SvgCore.getPlayerManager().getPlayer(uuid)));
+    }
+
+    /**
+     * Create an uplink from the owning login thread.
+     * @param serverApi active voice server
+     * @param player owning login
+     */
+    public SvgAudioSender(VoicechatServerApi serverApi, SvgPlayer player) {
+        this(serverApi, player, () -> true);
+    }
+
+    /**
+     * Bind microphone delivery to the login and web session that produced the frame.
+     * @param serverApi active voice server
+     * @param player owning login
+     * @param active session liveness check
+     */
+    public SvgAudioSender(VoicechatServerApi serverApi, SvgPlayer player, java.util.function.BooleanSupplier active) {
+        this.active = active;
         this.serverApi = serverApi;
-        this.playerUuid = playerUuid;
+        this.player = player;
+        this.playerUuid = player.getUniqueId();
+        if (!player.ownsPlayer()) throw new IllegalStateException("Audio sender created outside owner");
+        this.connection = serverApi.getConnectionOf(playerUuid);
+        if (connection == null) throw new IllegalStateException("No voice connection for " + playerUuid);
+        this.delegate = serverApi.createAudioSender(connection);
         this.encoder = serverApi.createEncoder();
-
-        VoicechatConnection connection = serverApi.getConnectionOf(playerUuid);
-
-        if (connection == null) {
-            throw new RuntimeException("no svc connection for uuid: " + playerUuid);
-        }
-
-        this.delegate = serverApi.createAudioSender(connection); //create the sender itself
-        boolean success = serverApi.registerAudioSender(delegate);
-
-        if (success) {
+        boolean registered = false;
+        try {
+            if (REGISTRY.getReadHoldCount() != 0) throw new IllegalStateException("Reentrant audio registration");
+            REGISTRY.writeLock().lock();
+            try { registered = serverApi.registerAudioSender(delegate); }
+            finally { REGISTRY.writeLock().unlock(); }
+            if (!registered) throw new IllegalStateException("Cannot register audio sender for " + playerUuid);
             connection.setConnected(true);
             connection.setDisabled(false);
-        } else {
-            SvgCore.getLogger().info("Failed to register SvgAudioSender for UUID: " + playerUuid);
+        } catch (RuntimeException | LinkageError failure) {
+            if (registered) unregister();
+            else audioExecutor.shutdownNow();
+            throw failure;
         }
     }
 
@@ -153,48 +192,67 @@ public final class SvgAudioSender {
     }
 
     private void deliver(byte[] opusPacket) {
-        if (closed.get()) {
+        if (closed.get()) return;
+        if (inFlight.incrementAndGet() > 8) {
+            inFlight.decrementAndGet();
             return;
         }
-        try {
-            if (!delegate.send(opusPacket)) {
-                SvgCore.getLogger().warning("[AudioSender] Failed to send audio for: " + playerUuid);
+        player.execute(() -> {
+            try {
+                if (closed.get()) return;
+                REGISTRY.readLock().lock();
+                try {
+                    if (!closed.get() && active.getAsBoolean() && !delegate.send(opusPacket)) {
+                        SvgCore.getLogger().debug("[AudioSender] SVC rejected audio for " + playerUuid);
+                    }
+                } finally {
+                    endPacket();
+                }
+            } catch (RuntimeException e) {
+                SvgCore.getLogger().debug("Failed to deliver audio for " + playerUuid, e);
+            } finally {
+                inFlight.decrementAndGet();
             }
-        } catch (Exception e) {
-            SvgCore.getLogger().debug("[AudioSender] Failed to deliver audio for " + playerUuid, e);
-        }
+        }, inFlight::decrementAndGet);
     }
 
-    /**
-     * Closes the AudioSender, and ends decoder.
-     * Marks closed first, drains the uplink worker, then closes the Opus encoder
-     * so encode cannot race with encoder.close().
-     */
+    // A microphone event can cause a synchronous disconnect. Defer that
+    // removal until the outermost send returns, never upgrade a read lock.
+    private static final ThreadLocal<java.util.ArrayDeque<SvgAudioSender>> deferred = new ThreadLocal<>();
+
+    private static void endPacket() {
+        REGISTRY.readLock().unlock();
+        var queue = deferred.get();
+        if (queue == null || REGISTRY.getReadHoldCount() != 0) return;
+        deferred.remove();
+        for (SvgAudioSender sender : queue) sender.detach();
+    }
+
+    private void detach() {
+        REGISTRY.writeLock().lock();
+        try { serverApi.unregisterAudioSender(delegate); }
+        finally { REGISTRY.writeLock().unlock(); }
+    }
+
+    /** Stop encoding and release the SVC sender exactly once. */
     public void unregister() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
-
-        audioExecutor.shutdown();
+        if (!closed.compareAndSet(false, true)) return;
+        audioExecutor.shutdownNow();
+        boolean owned = player.isOnline() && player.ownsPlayer();
         try {
-            if (!audioExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
-                audioExecutor.shutdownNow();
-                audioExecutor.awaitTermination(1, TimeUnit.SECONDS);
+            if (owned && REGISTRY.getReadHoldCount() == 0) {
+                REGISTRY.readLock().lock();
+                try { delegate.reset(); }
+                finally { endPacket(); }
             }
-        } catch (InterruptedException e) {
-            audioExecutor.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
-
-        try {
-            if (encoder != null) {
-                encoder.resetState();
-                encoder.close();
+        } finally {
+            if (REGISTRY.getReadHoldCount() == 0) {
+                detach();
+            } else {
+                if (deferred.get() == null) deferred.set(new java.util.ArrayDeque<>());
+                deferred.get().addLast(this);
             }
-        } catch (Exception e) {
-            SvgCore.getLogger().warning("[SvgAudioSender] Failed to close encoder for " + playerUuid + ": " + e.getMessage());
+            if (owned && player.isOnline()) connection.setConnected(false);
         }
-        delegate.reset();
-        serverApi.unregisterAudioSender(delegate); //end sender
     }
 }

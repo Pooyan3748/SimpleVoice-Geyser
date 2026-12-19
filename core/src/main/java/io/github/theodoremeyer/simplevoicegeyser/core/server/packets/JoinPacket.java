@@ -5,7 +5,6 @@ import de.maxhenkel.voicechat.api.VoicechatConnection;
 import io.github.theodoremeyer.simplevoicegeyser.core.SvgCore;
 import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.ConnectionStates;
 import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.SvgConnection;
-import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.auth.AuthException;
 import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.auth.AuthResponse;
 import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.compatibility.ClientCompatibilityResult;
 import io.github.theodoremeyer.simplevoicegeyser.core.server.connection.compatibility.ClientCompatibilityValidator;
@@ -71,7 +70,7 @@ public final class JoinPacket implements Packet {
 
         // A proxy token is only an alternative to password authentication.  A
         // supplied password must never be silently bypassed by a token.
-        AuthResponse response = JettyWebSocket.AUTHENTICATOR.authenticate(
+        AuthResponse response = JettyWebSocket.AUTHENTICATOR.credentials(
                 username,
                 password,
                 password.isBlank() ? proxyToken : ""
@@ -85,31 +84,49 @@ public final class JoinPacket implements Packet {
             return;
         }
 
-        SvgConnection connection = SvgCore.getConnectionManager().connect(
-                socket.getSession(),
-                response.player(),
-                socket.getAudioNegotiation(),
-                clientIdentity
-        );
-
-        socket.setConnection(connection);
-
-        try {
-            connection.authenticate();
-        } catch (AuthException e) {
-            SvgCore.getLogger().debug(
-                    "WebSocket: Failed to authenticate voice connection",
-                    e
-            );
-
-            connection.sendFatal(
-                    "Failed to initialize voice chat.",
-                    ConnectionStates.DisconnectCodes.FATAL_ERROR.getCode(),
-                    "voice_init_failure"
-            );
+        if (!socket.beginJoin()) {
+            socket.sendRaw(ConnectionStates.MessageType.ERROR, "Join already pending.", false);
             return;
         }
+        response.player().execute(() -> {
+            try {
+                if (!socket.joining()) return;
+                AuthResponse checked = JettyWebSocket.AUTHENTICATOR.authorize(response, username);
+                if (!checked.success()) {
+                    socket.sendRaw(ConnectionStates.MessageType.ERROR,
+                            "Authentication failed: " + checked.message(), false);
+                    return;
+                }
+                finish(socket, checked, clientIdentity);
+            } catch (RuntimeException | LinkageError failure) {
+                SvgCore.getLogger().error("Failed to initialize voice chat for " + response.uuid(), failure);
+                SvgConnection active = socket.getConnection();
+                if (active != null) {
+                    active.sendFatal("Failed to initialize voice chat.", 4004, "voice_init_failure");
+                } else {
+                    socket.sendRaw(ConnectionStates.MessageType.ERROR, "Failed to initialize voice chat.", true);
+                    socket.output().close(4004, "voice_init_failure");
+                }
+            } finally {
+                socket.finishJoin();
+            }
+        }, () -> {
+            socket.finishJoin();
+            socket.sendRaw(ConnectionStates.MessageType.ERROR, "Timeout: Player unavailable.", false);
+        });
+    }
 
+    private void finish(JettyWebSocket socket, AuthResponse response, ClientIdentity clientIdentity) {
+        if (!socket.joining()) return;
+        SvgConnection connection = SvgCore.getConnectionManager().connect(socket.getSession(), response.player(),
+                socket.getAudioNegotiation(), clientIdentity, socket.output());
+        socket.setConnection(connection);
+        if (!socket.joining()) {
+            connection.disconnect(1001, "Session closed during join");
+            return;
+        }
+        connection.authenticate();
+        if (!connection.isAuthenticated()) return;
         VoicechatConnection vcConnection =
                 SvgCore.getBridge().getVcServerApi().getConnectionOf(response.uuid());
 
@@ -163,7 +180,7 @@ public final class JoinPacket implements Packet {
         }
 
         try {
-            session.close(compatibility.closeCode(), compatibility.closeReason());
+            socket.output().close(compatibility.closeCode(), compatibility.closeReason());
         } catch (Exception ignored) {
         }
     }

@@ -1,5 +1,6 @@
 package io.github.theodoremeyer.simplevoicegeyser.fabric.impl.data;
 
+import io.github.theodoremeyer.simplevoicegeyser.core.api.data.SvgConfig;
 import com.google.gson.*;
 import io.github.theodoremeyer.simplevoicegeyser.core.api.data.SvgFile;
 import io.github.theodoremeyer.simplevoicegeyser.fabric.impl.FabricLogger;
@@ -23,7 +24,7 @@ public class ConfigFile extends SvgFile {
     private static final DateTimeFormatter BACKUP_TS = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
     private final File file;
-    private JsonObject data;
+    private volatile JsonObject data;
 
     private final FabricLogger logger;
 
@@ -40,7 +41,7 @@ public class ConfigFile extends SvgFile {
 
                 // Only responsibility: initialize empty + let higher layer decide defaults
                 this.data = new JsonObject();
-                save();
+                persist();
             } else {
                 load();
             }
@@ -143,7 +144,9 @@ public class ConfigFile extends SvgFile {
     }
 
     @Override
-    public void save() {
+    public void save() { persist(); }
+
+    private void persist() {
         try (FileWriter writer = new FileWriter(file)) {
             GSON.toJson(data, writer);
         } catch (IOException e) {
@@ -233,5 +236,25 @@ public class ConfigFile extends SvgFile {
             logger.error("[Config] Failed backing up config.json", e);
             return "";
         }
+    }
+
+
+    private ConfigFile(File file, FabricLogger logger, JsonObject tree) {
+        this.file = file;
+        this.logger = logger;
+        this.data = tree;
+    }
+
+    @Override
+    public SvgConfig reloaded() {
+        JsonObject tree;
+        try (FileReader reader = new FileReader(file)) {
+            tree = JsonParser.parseReader(reader).getAsJsonObject();
+        } catch (IOException | RuntimeException error) {
+            throw new IllegalStateException("Cannot reload " + file, error);
+        }
+        SvgConfig result = new SvgConfig(new ConfigFile(file, logger, tree));
+        data = tree;
+        return result;
     }
 }

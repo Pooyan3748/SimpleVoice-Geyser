@@ -54,9 +54,13 @@ subprojects {
         }
     }
 
+    // The class converter in early Folia 1.20.1 cannot read Java 21
+    // bytecode. Keep the existing toolchains and test source levels.
+    def toolchainRelease = targetJava as int
+    def mainRelease = project.name in ['core', 'spigot'] ? 17 : toolchainRelease
     tasks.withType(JavaCompile).configureEach {
         options.encoding = "UTF-8"
-        options.release.set(targetJava as int)
+        options.release.set(name == 'compileJava' ? mainRelease : toolchainRelease)
     }
 
     tasks.withType(Jar).configureEach {

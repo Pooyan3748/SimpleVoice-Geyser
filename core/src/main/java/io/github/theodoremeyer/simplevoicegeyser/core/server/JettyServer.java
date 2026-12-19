@@ -37,7 +37,7 @@ public final class JettyServer {
 
         double idleTimeoutMinutes = SvgCore.getConfig().IDLE_TIMEOUT.get();
 
-        idleTimeoutMinutes = Math.clamp(idleTimeoutMinutes, 0.5, 10.0);
+        idleTimeoutMinutes = Math.max(0.5, Math.min(idleTimeoutMinutes, 10.0));
 
         SvgCore.getLogger().info("Idle timeout: " + idleTimeoutMinutes + " minutes.");
 

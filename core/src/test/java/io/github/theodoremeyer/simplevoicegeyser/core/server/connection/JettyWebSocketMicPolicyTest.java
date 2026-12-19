@@ -1,5 +1,7 @@
 package io.github.theodoremeyer.simplevoicegeyser.core.server.connection;
 
+import java.util.concurrent.LinkedBlockingQueue;
+import org.eclipse.jetty.websocket.api.WriteCallback;
 import de.maxhenkel.voicechat.api.VoicechatConnection;
 import de.maxhenkel.voicechat.api.VoicechatServerApi;
 import de.maxhenkel.voicechat.api.audiolistener.PlayerAudioListener;
@@ -165,6 +167,12 @@ class JettyWebSocketMicPolicyTest {
         int closeCode;
         int closeCalls;
         volatile int encodeCalls;
+        final Thread owner = Thread.currentThread();
+        final LinkedBlockingQueue<Runnable> mailbox = new LinkedBlockingQueue<>();
+        volatile boolean dispatch;
+        volatile Thread delivery;
+        volatile boolean quitDuringSend;
+        final CountDownLatch unregistered = new CountDownLatch(1);
         String closeReason;
 
         Fixture(Boolean allowLegacy) throws Exception { this(allowLegacy, "legacy"); }
@@ -182,7 +190,10 @@ class JettyWebSocketMicPolicyTest {
             }));
             socket = new JettyWebSocket();
             RemoteEndpoint remote = proxy(RemoteEndpoint.class, (p, m, a) -> {
-                if (m.getName().equals("sendString")) messages.add(new JSONObject((String) a[0]));
+                if (m.getName().equals("sendString")) {
+                    messages.add(new JSONObject((String) a[0]));
+                    if (a.length == 2) ((org.eclipse.jetty.websocket.api.WriteCallback) a[1]).writeSuccess();
+                }
                 return defaultValue(m.getReturnType());
             });
             session = proxy(Session.class, (p, m, a) -> switch (m.getName()) {
@@ -213,6 +224,11 @@ class JettyWebSocketMicPolicyTest {
                 @Override public String getName() { return "test-player"; }
                 @Override public boolean hasPermission(String permission) { return true; }
                 @Override public boolean isOnline() { return true; }
+                @Override public boolean ownsPlayer() { return !dispatch || owner == Thread.currentThread(); }
+                @Override public void execute(Runnable action, Runnable rejected) {
+                    if (ownsPlayer()) action.run();
+                    else mailbox.add(action);
+                }
                 @Override public Object getPlayer() { return null; }
                 @Override public void chat(String message) {}
                 @Override public void sendMessage(String message) {}
@@ -247,7 +263,14 @@ class JettyWebSocketMicPolicyTest {
                 return defaultValue(m.getReturnType());
             });
             AudioSender sender = proxy(AudioSender.class, (p, m, a) -> {
-                if (m.getName().equals("send")) { sentAudio.add((byte[]) a[0]); pcmSent.countDown(); audioSent.countDown(); return true; }
+                if (m.getName().equals("send")) {
+                    delivery = Thread.currentThread();
+                    sentAudio.add((byte[]) a[0]);
+                    if (quitDuringSend) socket.onClose(1001, "Left during send");
+                    pcmSent.countDown();
+                    audioSent.countDown();
+                    return true;
+                }
                 return defaultValue(m.getReturnType());
             });
             return proxy(VoicechatServerApi.class, (p, m, a) -> switch (m.getName()) {
@@ -256,6 +279,7 @@ class JettyWebSocketMicPolicyTest {
                 case "createDecoder" -> proxy(OpusDecoder.class, (d, method, args) -> defaultValue(method.getReturnType()));
                 case "playerAudioListenerBuilder" -> builder;
                 case "registerAudioListener", "registerAudioSender" -> true;
+                case "unregisterAudioSender" -> { unregistered.countDown(); yield true; }
                 case "createAudioSender" -> sender;
                 case "getAudioConverter" -> proxy(m.getReturnType(), (c, method, args) ->
                         method.getName().equals("bytesToShorts") ? new short[((byte[]) args[0]).length / 2]
@@ -282,6 +306,7 @@ class JettyWebSocketMicPolicyTest {
         if (type == boolean.class) return false;
         if (type == int.class) return 0;
         if (type == long.class) return 0L;
+        if (type == double.class) return 0D;
         return null;
     }
 
@@ -300,5 +325,101 @@ class JettyWebSocketMicPolicyTest {
         @Override public void reload() {}
         @Override public File getFile() { return new File("test-config.yml"); }
         @Override public String backup() { return ""; }
+    }
+
+
+    @Test
+    void queuedVoiceIsDeliveredOnOwnerAndDroppedAfterClose() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.dispatch = true;
+            f.authenticate();
+            f.capabilities("opus");
+            byte[] data = {19, 20};
+            f.socket.onMessage(data, 0, 2);
+            Runnable first = f.mailbox.poll(3, TimeUnit.SECONDS);
+            assertNotNull(first);
+            data[0] = 45;
+            assertTrue(f.sentAudio.isEmpty());
+            first.run();
+            assertSame(Thread.currentThread(), f.delivery);
+            assertArrayEquals(new byte[]{19, 20}, f.sentAudio.getFirst());
+            f.socket.onMessage(data, 0, 2);
+            Runnable late = f.mailbox.poll(3, TimeUnit.SECONDS);
+            assertNotNull(late);
+            f.socket.onClose(1001, "gone");
+            late.run();
+            assertEquals(1, f.sentAudio.size());
+            assertEquals(0, f.unregistered.getCount());
+        }
+    }
+
+    @Test
+    void reentrantVoiceDisconnectUnregistersAfterSend() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.authenticate();
+            f.capabilities("opus");
+            f.quitDuringSend = true;
+            f.socket.onMessage(new byte[]{3}, 0, 1);
+            assertTrue(f.unregistered.await(3, TimeUnit.SECONDS));
+            assertNull(SvgCore.getConnectionManager().get(f.socket.getConnection().getUuid()));
+        }
+    }
+
+    @Test
+    void staleDisconnectCannotRemoveReplacement() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.authenticate();
+            SvgConnection old = f.socket.getConnection();
+            Session next = proxy(Session.class, (p, m, a) ->
+                    m.getName().equals("isOpen") ? true : defaultValue(m.getReturnType()));
+            ConnectionManager manager = SvgCore.getConnectionManager();
+            SvgConnection fresh = manager.connect(next, old.getPlayer(), f.socket.getAudioNegotiation(),
+                    old.getClientIdentity());
+            manager.remove(old);
+            manager.disconnect(old, 1001, "stale");
+            assertEquals(4001, f.closeCode);
+            assertSame(fresh, manager.get(old.getUuid()));
+            assertFalse(fresh.isClosed());
+        }
+    }
+
+    @Test
+    void closeInvalidatesPendingJoin() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            assertTrue(f.socket.beginJoin());
+            assertFalse(f.socket.beginJoin());
+            f.socket.onClose(1001, "closed");
+            assertFalse(f.socket.joining());
+            assertFalse(f.socket.beginJoin());
+        }
+    }
+
+    @Test
+    void boundedWriterSerializesControlFramesAndClearsVoiceOnClose() {
+        List<String> sent = new ArrayList<>();
+        Queue<WriteCallback> callbacks = new ArrayDeque<>();
+        RemoteEndpoint remote = proxy(RemoteEndpoint.class, (p, m, a) -> {
+            assertTrue(callbacks.isEmpty(), "overlapping writes");
+            sent.add(m.getName().equals("sendString") ? (String) a[0] : "voice");
+            callbacks.add((WriteCallback) a[1]);
+            return null;
+        });
+        Session session = proxy(Session.class, (p, m, a) -> switch (m.getName()) {
+            case "isOpen" -> true;
+            case "getRemote" -> remote;
+            case "close" -> { sent.add("close " + a[0]); yield null; }
+            default -> defaultValue(m.getReturnType());
+        });
+        Outbound out = new Outbound(session);
+        assertTrue(out.audio(new byte[]{1}));
+        for (int i = 0; i < 8; i++) assertTrue(out.audio(new byte[]{2}));
+        assertFalse(out.audio(new byte[]{3}));
+        assertTrue(out.text("first"));
+        assertTrue(out.text("last"));
+        out.close(4003, "left");
+        assertFalse(out.text("after close"));
+        assertEquals(List.of("voice"), sent);
+        while (!callbacks.isEmpty()) callbacks.remove().writeSuccess();
+        assertEquals(List.of("voice", "first", "last", "close 4003"), sent);
     }
 }
