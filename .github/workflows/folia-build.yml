@@ -1,0 +1,105 @@
+name: Folia Build
+
+on:
+  push:
+    branches:
+      - folia-support
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: folia-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build SimpleVoice-Geyser Folia
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Verify Java and Gradle
+        run: |
+          java -version
+          bash ./gradlew --version
+
+      - name: Run tests and build plugin
+        run: |
+          bash ./gradlew \
+            --no-daemon \
+            --configure-on-demand \
+            --stacktrace \
+            :core:test \
+            :spigot:build
+
+      - name: Verify Folia support and prepare artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          JARS=(spigot/build/libs/Svg-Spigot-*.jar)
+
+          if [ "${#JARS[@]}" -ne 1 ]; then
+            echo "Expected exactly one plugin JAR."
+            exit 1
+          fi
+
+          JAR="${JARS[0]}"
+
+          unzip -tq "$JAR"
+
+          unzip -p "$JAR" plugin.yml > "$RUNNER_TEMP/plugin.yml"
+
+          grep -Eq '^folia-supported:[[:space:]]*true[[:space:]]*$' \
+            "$RUNNER_TEMP/plugin.yml"
+
+          jar tf "$JAR" > "$RUNNER_TEMP/classes.txt"
+
+          grep -Fx \
+            'io/github/theodoremeyer/simplevoicegeyser/spigotmc/ServerTasks.class' \
+            "$RUNNER_TEMP/classes.txt"
+
+          mkdir -p artifacts
+
+          NAME="$(basename "$JAR" .jar)-Folia.jar"
+
+          cp "$JAR" "artifacts/$NAME"
+
+          cd artifacts
+
+          sha256sum "$NAME" | tee "$NAME.sha256"
+
+          echo "Folia package verification successful."
+
+      - name: Upload compiled Folia plugin
+        uses: actions/upload-artifact@v7
+        with:
+          name: SimpleVoice-Geyser-Folia-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Folia-Test-Reports-${{ github.run_number }}
+          path: core/build/reports/tests/test/
+          if-no-files-found: ignore
+          retention-days: 14
